@@ -215,6 +215,77 @@ pub fn scan_partition_lengths(
     out
 }
 
+// COPIED FROM rvt-rs e56245f partition_type_parameters.rs: same length decoder,
+// search only requested owners; retain every block (including id 0) as a boundary.
+fn scan_partition_lengths_selected(
+    buf: &[u8],
+    declared_ids: &BTreeSet<u32>,
+    parameters: &BTreeSet<i64>,
+    types: &BTreeSet<u32>,
+) -> BTreeMap<u32, BTreeMap<i64, f64>> {
+    // A self-overlapping needle can make non-overlapping find_iter depend on
+    // earlier matches outside this span. Preserve upstream's global phase then.
+    if parameters.iter().any(|parameter| {
+        let tag = parameter.to_le_bytes();
+        (1..tag.len()).any(|n| tag[..n] == tag[tag.len()-n..])
+    }) {
+        crate::walker::export_timing::mark("partition/type-lengths self-overlap fallback");
+        return scan_partition_lengths(buf, declared_ids, parameters).into_iter()
+            .filter(|(owner, _)| types.contains(owner)).collect();
+    }
+    let blocks = value_blocks(buf, declared_ids);
+    let ranges: Vec<(usize, usize)> = blocks.iter().enumerate()
+        .filter(|(_, (_, owner))| owner.is_some_and(|id| types.contains(&id)))
+        .map(|(i, (start, _))| (start + 1, blocks.get(i + 1).map_or(buf.len(), |next| next.0 + 1)))
+        .collect();
+    let scanned: usize = ranges.iter().map(|(start, end)| end - start).sum();
+    let mut hits = 0usize;
+    let mut values: BTreeMap<(u32, i64), Option<f64>> = BTreeMap::new();
+    for &parameter in parameters {
+        let tag = parameter.to_le_bytes();
+        for at in ranges.iter().flat_map(|&(start, end)| {
+            let search_end = end.saturating_add(tag.len() - 1).min(buf.len());
+            memchr::memmem::find_iter(&buf[start..search_end], &tag)
+                .map(move |at| start + at).filter(move |&at| at < end)
+        }) {
+            hits += 1;
+            let Some(value) = at
+                .checked_sub(16)
+                .and_then(|start| buf.get(start..at))
+                .filter(|entry| entry[8..] == [0xff; 8])
+                .map(|entry| f64::from_le_bytes(entry[..8].try_into().expect("8 bytes")))
+                .filter(|value| value.is_finite() && value.abs() <= MAX_LENGTH_FEET)
+            else {
+                continue;
+            };
+            let index = blocks.partition_point(|(start, _)| *start < at);
+            let Some(&(_, Some(owner))) = index.checked_sub(1).and_then(|i| blocks.get(i)) else {
+                continue;
+            };
+            values
+                .entry((owner, parameter))
+                .and_modify(|seen| {
+                    if *seen != Some(value) {
+                        *seen = None;
+                    }
+                })
+                .or_insert(Some(value));
+        }
+    }
+    crate::walker::export_timing::mark(&format!(
+        "partition/type-lengths bytes={} blocks={} selected_blocks={} parameters={} search_bytes={} full_search_bytes={} hits={}",
+        buf.len(), blocks.len(), ranges.len(), parameters.len(), scanned.saturating_mul(parameters.len()),
+        buf.len().saturating_mul(parameters.len()), hits,
+    ));
+    let mut out: BTreeMap<u32, BTreeMap<i64, f64>> = BTreeMap::new();
+    for ((owner, parameter), value) in values {
+        if let Some(value) = value {
+            out.entry(owner).or_default().insert(parameter, value);
+        }
+    }
+    out
+}
+
 /// What a window's opening is built from, from its type (RE-93), feet.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WindowTypeOpening {
@@ -455,7 +526,7 @@ fn type_lengths(
         let Ok(inflated) = rf.inflated_partition(&stream) else {
             continue;
         };
-        for (owner, found) in scan_partition_lengths(inflated.bytes(), declared, parameters) {
+        for (owner, found) in scan_partition_lengths_selected(inflated.bytes(), declared, parameters, types) {
             if !types.contains(&owner) {
                 continue;
             }
@@ -504,4 +575,39 @@ fn value_blocks(buf: &[u8], declared_ids: &BTreeSet<u32>) -> Vec<(usize, Option<
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod selected_length_tests {
+    use super::*;
+    fn block(buf: &mut Vec<u8>, id: u64, entries: &[(i64, f64)]) {
+        buf.extend(id.to_le_bytes()); buf.extend(VALUE_BLOCK_MARK);
+        for &(parameter, value) in entries {
+            buf.extend(value.to_le_bytes()); buf.extend([0xff; 8]); buf.extend(parameter.to_le_bytes());
+        }
+    }
+    #[test]
+    fn selected_spans_equal_full_scan_with_conflicts_zero_boundaries_and_missing_types() {
+        let declared = BTreeSet::from([1, 2, 3]);
+        let params = BTreeSet::from([-1001301, -1001302]);
+        let mut buf = vec![17; 25];
+        block(&mut buf, 1, &[(-1001301, 2.0), (-1001302, 4.0)]);
+        block(&mut buf, 0, &[(-1001301, 9.0)]);
+        block(&mut buf, 2, &[(-1001301, 3.0), (-1001301, 4.0)]);
+        block(&mut buf, 3, &[(-1001301, 5.0)]);
+        block(&mut buf, 1, &[(-1001302, 7.0)]);
+        for types in [BTreeSet::new(), BTreeSet::from([1]), BTreeSet::from([2, 3]), BTreeSet::from([1, 2, 3, 99])] {
+            let expected: BTreeMap<_, _> = scan_partition_lengths(&buf, &declared, &params)
+                .into_iter().filter(|(id, _)| types.contains(id)).collect();
+            assert_eq!(scan_partition_lengths_selected(&buf, &declared, &params, &types), expected);
+        }
+    }
+    #[test]
+    fn self_overlapping_parameter_preserves_global_nonoverlapping_match_phase() {
+        let mut buf = vec![0; 35]; block(&mut buf, 1, &[(0, 2.0), (-1, 3.0)]);
+        let declared = BTreeSet::from([1]); let types = declared.clone();
+        let params = BTreeSet::from([0, -1]);
+        assert_eq!(scan_partition_lengths_selected(&buf, &declared, &params, &types),
+            scan_partition_lengths(&buf, &declared, &params));
+    }
 }

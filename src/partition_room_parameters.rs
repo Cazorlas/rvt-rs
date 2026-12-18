@@ -480,6 +480,53 @@ pub const FUNCTION_PARAMETER: i64 = -1_001_006;
 /// disagree gets nothing (#800). On RE1 Architecture the door and
 /// floor types' [`FUNCTION_PARAMETER`] is Revit's `IsExternal` on
 /// 5 of 5 doors (interior and exterior) and 2 of 2 floors.
+// COPIED FROM rvt-rs e56245f partition_room_parameters.rs: same enclosing
+// search, indexed by plausible header offsets. Keep nested headers and reject
+// bad Adler candidates lazily; unlike data_objects(), never skip nested payloads.
+struct OwnerIndex {
+    candidates: Vec<usize>,
+    verified: BTreeMap<usize, Option<DataObject>>,
+    queries: usize,
+    visited: usize,
+    crc_bytes: usize,
+}
+impl OwnerIndex {
+    fn new(buf: &[u8]) -> Self {
+        let mut candidates = Vec::new();
+        // memmem::find_iter is non-overlapping; zero words can overlap, so
+        // find one zero byte then check its following three bytes instead.
+        for zero in memchr::memchr_iter(0, buf) {
+            let Some(p) = zero.checked_sub(4) else { continue; };
+            let Some(header) = buf.get(p..p + DATA_OBJECT_HEADER) else { continue; };
+            if header[4..8] != [0; 4] { continue; }
+            let size = u32::from_le_bytes(header[12..16].try_into().unwrap()) as usize;
+            let Some(end) = (p + DATA_OBJECT_HEADER).checked_add(size) else { continue; };
+            if size >= 4 && end <= buf.len()
+                && buf[end - 4..end] == (size as u32).to_le_bytes() {
+                candidates.push(p);
+            }
+        }
+        Self { candidates, verified: BTreeMap::new(), queries: 0, visited: 0, crc_bytes: 0 }
+    }
+    fn owner(&mut self, buf: &[u8], at: usize) -> Option<u32> {
+        self.queries += 1;
+        let last = at.checked_sub(DATA_OBJECT_HEADER)?;
+        let low = at.saturating_sub(DATA_OBJECT_SEARCH);
+        let before = self.candidates.partition_point(|&p| p <= last);
+        for &p in self.candidates[..before].iter().rev().take_while(|&&p| p >= low) {
+            self.visited += 1;
+            let object = self.verified.entry(p).or_insert_with(|| {
+                let size = u32::from_le_bytes(buf[p+12..p+16].try_into().unwrap()) as usize;
+                self.crc_bytes += size;
+                verified_data_object(buf, p)
+            });
+            if let Some(object) = object.filter(|object| object.end > at) {
+                return Some(object.element_id);
+            }
+        }
+        None
+    }
+}
 pub fn scan_integer_parameter(
     rf: &mut RevitFile,
     revit_version: u32,
@@ -497,16 +544,21 @@ pub fn scan_integer_parameter(
         };
         let partition = partition_number(&stream);
         let buf = inflated.bytes();
+        let mut owners = OwnerIndex::new(buf);
         for hit in memchr::memmem::find_iter(buf, &tag) {
             let Some(value) = read_u32(buf, hit + tag.len()) else {
                 continue;
             };
-            let Some(element) = enclosing_data_object(buf, hit).filter(|id| elements.contains(id))
+            let Some(element) = owners.owner(buf, hit).filter(|id| elements.contains(id))
             else {
                 continue;
             };
             found.offer(element, partition, value);
         }
+        crate::walker::export_timing::mark(&format!(
+            "partition/integer-owner-index bytes={} headers={} queries={} candidates_visited={} crc_bytes={}",
+            buf.len(), owners.candidates.len(), owners.queries, owners.visited, owners.crc_bytes,
+        ));
     }
     found.into_values()
 }
@@ -821,4 +873,42 @@ pub fn scan_room_parameter_entries(
         }
     }
     found.into_values()
+}
+
+#[cfg(test)]
+mod owner_index_tests {
+    use super::*;
+    fn object(id: u32, payload: &[u8]) -> Vec<u8> {
+        let class = 12u32;
+        let size = payload.len() as u32 + 4;
+        let mut sum = simd_adler32::Adler32::new();
+        sum.write(&class.to_le_bytes()); sum.write(payload);
+        let mut out = Vec::new();
+        for word in [id, 0, sum.finish(), size, class] { out.extend(word.to_le_bytes()); }
+        out.extend(payload); out.extend(size.to_le_bytes()); out
+    }
+    #[test]
+    fn indexed_owner_equals_backward_search_for_nested_invalid_and_boundary_hits() {
+        let inner = object(22, &[17; 48]);
+        let mut payload = vec![17; 30]; payload.extend(&inner); payload.extend([17; 30]);
+        let mut buf = vec![17; 40]; buf.extend(object(11, &payload));
+        let mut corrupt = object(33, &[17; 25]); corrupt[8] ^= 1;
+        buf.extend(corrupt); buf.extend([17; 30]);
+        let mut index = OwnerIndex::new(&buf);
+        for at in 0..buf.len() {
+            assert_eq!(index.owner(&buf, at), enclosing_data_object(&buf, at), "at={at}");
+        }
+        let checks = index.verified.len();
+        for at in 0..buf.len() { index.owner(&buf, at); }
+        assert_eq!(index.verified.len(), checks, "reuse header validation");
+        assert!(checks > 0);
+    }
+    #[test]
+    fn indexed_owner_keeps_search_distance_limit() {
+        let buf = object(44, &vec![17; DATA_OBJECT_SEARCH + 50]);
+        let mut index = OwnerIndex::new(&buf);
+        for at in [19, 20, DATA_OBJECT_SEARCH, DATA_OBJECT_SEARCH+1, buf.len()-1] {
+            assert_eq!(index.owner(&buf, at), enclosing_data_object(&buf, at));
+        }
+    }
 }
