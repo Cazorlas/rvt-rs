@@ -279,13 +279,36 @@ impl RevitFile {
     /// `Partitions/*` above all, where a geometry export otherwise
     /// inflates the same ~180 MiB a dozen times over.
     pub fn inflated_partition(&mut self, name: &str) -> Result<Arc<compression::InflatedStream>> {
+        self.inflated_partition_measured(name, false)
+    }
+
+    pub(crate) fn inflated_partition_for_strings(&mut self, name: &str) -> Result<Arc<compression::InflatedStream>> {
+        self.inflated_partition_measured(name, true)
+    }
+
+    fn inflated_partition_measured(&mut self, name: &str, trace_strings: bool) -> Result<Arc<compression::InflatedStream>> {
+        use crate::walker::export_timing;
         if let Some(cached) = self.inflated.get(name) {
+            if trace_strings {
+                export_timing::mark(&format!("partition/string-records/inflate-cache-hit stream={name} bytes={} chunks={}", cached.bytes().len(), cached.chunk_count()));
+            }
             return Ok(Arc::clone(cached));
         }
+        if trace_strings { export_timing::mark("partition/string-records/read/start"); }
         let raw = self.read_stream(name)?;
+        if trace_strings {
+            export_timing::mark(&format!("partition/string-records/read/end stream={name} stored_bytes={}", raw.len()));
+            export_timing::mark("partition/string-records/inflate/start");
+        }
+        let inflate_started = if trace_strings { export_timing::now() } else { 0.0 };
         let inflated = Arc::new(compression::InflatedStream::from_stored(name, &raw));
+        if trace_strings {
+            // Includes checksum-page preparation, gzip members and their concatenation.
+            export_timing::mark(&format!("partition/string-records/inflate/end bytes={} chunks={} total_ms={:.3}", inflated.bytes().len(), inflated.chunk_count(), export_timing::now() - inflate_started));
+        }
         self.inflated
             .insert(name.to_string(), Arc::clone(&inflated));
+        if trace_strings { export_timing::mark("partition/string-records/inflate-cache-store/end"); }
         Ok(inflated)
     }
 
@@ -405,8 +428,10 @@ impl RevitFile {
         if let Some(cached) = &self.partition_strings {
             return Ok(Arc::clone(cached));
         }
+        let started = crate::walker::export_timing::now();
         let records = Arc::new(crate::object_graph::extract_partition_string_records(self)?);
         self.partition_strings = Some(Arc::clone(&records));
+        crate::walker::export_timing::mark(&format!("partition/string-records/records-cache-store/end records={} total_ms={:.3}", records.len(), crate::walker::export_timing::now() - started));
         Ok(records)
     }
 

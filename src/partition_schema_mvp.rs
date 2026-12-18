@@ -117,7 +117,9 @@ pub fn recover_partition_schema_mvp(
     let mut out = PartitionSchemaMvp::default();
 
     // --- Levels + Materials from partition strings / ArcWall elev ---
+    crate::walker::export_timing::mark("partition/string-records/start");
     let strings = rf.partition_string_records().unwrap_or_default();
+    crate::walker::export_timing::mark("partition/string-records/end");
     let string_values: Vec<&str> = strings.iter().map(|r| r.value.as_str()).collect();
 
     let level_names = building_storey_name_candidates(string_values.iter().copied());
@@ -252,12 +254,16 @@ pub fn recover_partition_schema_mvp(
     // once here for every category below: each record-backed element
     // binds to the Level its counted reference list names, when it
     // names exactly one (#219, RE-27).
+    crate::walker::export_timing::mark("partition/level-element-ids/start");
     let level_ids = level_element_ids(rf, revit_version)?;
+    crate::walker::export_timing::mark("partition/level-element-ids/end");
     // Columns and walls come out of one sweep: Revit cuts a column
     // with the walls it is joined to, so the column body needs the
     // wall boxes (#239, RE-29 §5), and inflating the partitions twice
     // to get them would dominate the cost.
+    crate::walker::export_timing::mark("partition/column-wall-records/start");
     let (column_records, wall_records) = column_and_wall_records(rf, revit_version)?;
+    crate::walker::export_timing::mark("partition/column-wall-records/end");
     let wall_instances: Vec<crate::partition_element_records::PartitionElementRecord> =
         select_instance_records(wall_records.clone())
             .into_values()
@@ -6288,10 +6294,12 @@ fn column_and_wall_records(
     if !per::supports_revit_version(revit_version) {
         return Ok((Vec::new(), Vec::new()));
     }
+    crate::walker::export_timing::mark("partition/columns-walls/declared-start");
     let declared: BTreeSet<u32> = match crate::elem_table::parse_records(rf) {
         Ok(records) => crate::elem_table::declared_ids(&records),
         Err(_) => return Ok((Vec::new(), Vec::new())),
     };
+    crate::walker::export_timing::mark(&format!("partition/columns-walls/declared-end ids={}", declared.len()));
     if declared.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }

@@ -216,20 +216,40 @@ impl InflatedStream {
     /// Inflate every member of `stored` and concatenate them in order.
     pub fn from_stored(stream_name: &str, stored: &[u8]) -> Self {
         let prepared = prepare_stream_for_inflate(stream_name, stored);
-        let chunks = inflate_all_members_with_limits(
-            prepared.as_ref(),
-            InflateLimits::default(),
-            1024 * 1024 * 1024,
-        );
-        let total: usize = chunks.iter().map(|(_, _, chunk)| chunk.len()).sum();
-        let mut concat = Vec::with_capacity(total);
-        let mut chunk_ends = Vec::with_capacity(chunks.len());
-        let mut members = Vec::with_capacity(chunks.len());
-        for (offset, consumed, chunk) in &chunks {
-            concat.extend_from_slice(chunk);
+        // COPIED FROM inflate_all_members_with_limits: preserve every candidate,
+        // failed-member skip and aggregate limit; retain only one scratch member.
+        let started = crate::walker::export_timing::now();
+        let aggregate = 1024 * 1024 * 1024;
+        let mut concat = Vec::new();
+        let mut chunk_ends = Vec::new();
+        let mut members = Vec::new();
+        let mut scratch = Vec::new();
+        let mut attempts = 0usize;
+        for offset in find_gzip_offsets(prepared.as_ref()) {
+            attempts += 1;
+            let consumed = match inflate_member_into_with_limits(
+                prepared.as_ref(), offset, InflateLimits::default(), &mut scratch,
+            ) {
+                Ok(consumed) => consumed,
+                Err(_) => continue,
+            };
+            let next = concat.len().saturating_add(scratch.len());
+            if next > aggregate { break; }
+            // Bound geometric growth by the same 1 GiB aggregate limit. Never
+            // retain all member Vecs alongside a second full concatenation.
+            if next > concat.capacity() {
+                let capacity = next.max(concat.capacity().saturating_mul(2)).min(aggregate);
+                concat.reserve_exact(capacity - concat.len());
+            }
+            concat.extend_from_slice(&scratch);
             chunk_ends.push(concat.len());
-            members.push((*offset, *consumed));
+            members.push((offset, consumed));
         }
+        crate::walker::export_timing::mark(&format!(
+            "partition/inflate-reuse/end bytes={} chunks={} attempts={attempts} output_capacity={} scratch_capacity={} total_ms={:.3}",
+            concat.len(), members.len(), concat.capacity(), scratch.capacity(),
+            crate::walker::export_timing::now() - started,
+        ));
         Self {
             concat,
             chunk_ends,
@@ -272,6 +292,51 @@ impl InflatedStream {
             start = *end;
             slice
         })
+    }
+}
+
+#[cfg(test)]
+mod t10_inflate_reuse_tests {
+    use super::*;
+
+    #[test]
+    fn streamed_members_equal_original_collector_bytes_offsets_and_boundaries() {
+        let mut stored = vec![17; 13];
+        for payload in [vec![], vec![42; 150_000], b"last member".to_vec()] {
+            stored.extend(truncated_gzip_encode(&payload).unwrap());
+            // Header-looking garbage must still be attempted and rejected.
+            stored.extend([0x1f, 0x8b, 0x08, 0xff, 17, 17]);
+        }
+        let expected = inflate_all_members_with_limits(&stored, InflateLimits::default(), 1024 * 1024 * 1024);
+        let actual = InflatedStream::from_stored("unpaged-test", &stored);
+        assert_eq!(actual.chunk_count(), expected.len());
+        let mut end = 0;
+        for ((offset, consumed, chunk), actual_chunk) in expected.iter().zip(actual.chunks()) {
+            assert_eq!(actual_chunk, chunk);
+            assert_eq!(actual.member_at(*offset), Some((chunk.as_slice(), *consumed)));
+            end += chunk.len();
+        }
+        assert_eq!(actual.bytes().len(), end);
+        let joined: Vec<_> = expected.into_iter().flat_map(|(_, _, chunk)| chunk).collect();
+        assert_eq!(actual.bytes(), joined);
+    }
+
+    #[test]
+    fn scratch_is_reused_and_cleared_after_failure_and_limits_are_preserved() {
+        let stored = truncated_gzip_encode(&vec![42; 150_000]).unwrap();
+        let mut scratch = Vec::new();
+        let first = inflate_member_into_with_limits(&stored, 0, InflateLimits::default(), &mut scratch).unwrap();
+        let capacity = scratch.capacity();
+        let pointer = scratch.as_ptr();
+        let second = inflate_member_into_with_limits(&stored, 0, InflateLimits::default(), &mut scratch).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(scratch.capacity(), capacity);
+        assert_eq!(scratch.as_ptr(), pointer);
+        assert!(inflate_member_into_with_limits(&stored, 0, InflateLimits { max_output_bytes: 10 }, &mut scratch).is_err());
+        assert!(inflate_member_into_with_limits(&[], 0, InflateLimits::default(), &mut scratch).is_err());
+        assert!(scratch.is_empty());
+        inflate_member_into_with_limits(&stored, 0, InflateLimits::default(), &mut scratch).unwrap();
+        assert_eq!(scratch, vec![42; 150_000]);
     }
 }
 
@@ -525,6 +590,21 @@ pub fn inflate_member_at_with_limits(
     offset: usize,
     limits: InflateLimits,
 ) -> Result<(Vec<u8>, usize)> {
+    let mut out = Vec::new();
+    let consumed = inflate_member_into_with_limits(data, offset, limits, &mut out)?;
+    out.shrink_to_fit();
+    Ok((out, consumed))
+}
+
+// Same decoder and error boundaries as the public owned-result entry point.
+// Clearing before header validation also discards partial output after failures.
+fn inflate_member_into_with_limits(
+    data: &[u8],
+    offset: usize,
+    limits: InflateLimits,
+    out: &mut Vec<u8>,
+) -> Result<usize> {
+    out.clear();
     let header_len =
         gzip_header_len(data, offset).ok_or_else(|| Error::Decompress("no gzip header".into()))?;
     let body_start = offset
@@ -542,7 +622,7 @@ pub fn inflate_member_at_with_limits(
         .saturating_mul(4)
         .min(INITIAL_INFLATE_CAPACITY_BYTES)
         .min(limits.max_output_bytes);
-    let mut out = Vec::with_capacity(cap);
+    if out.capacity() < cap { out.reserve_exact(cap); }
     // Chunked read loop so we can enforce the cap deterministically.
     let mut decoder = DeflateDecoder::new(body);
     let mut buf = [0u8; 8192];
@@ -566,8 +646,7 @@ pub fn inflate_member_at_with_limits(
     }
     // Results are retained per member by the chunk collectors; trim the
     // amortised-growth slack so retained buffers cost what they hold.
-    out.shrink_to_fit();
-    Ok((out, header_len + decoder.total_in() as usize))
+    Ok(header_len + decoder.total_in() as usize)
 }
 
 /// Inflate the DEFLATE stream that follows a gzip header starting at `offset`.

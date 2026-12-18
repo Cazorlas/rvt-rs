@@ -137,21 +137,39 @@ pub struct StringRecord {
 /// binary bytes rarely satisfy both the length bound and the printable-text
 /// check simultaneously.
 pub fn extract_string_records(decomp: &[u8]) -> Vec<StringRecord> {
+    extract_string_records_range(decomp, 0, decomp.len()).0
+}
+
+fn extract_string_records_range(decomp: &[u8], start: usize, end: usize) -> (Vec<StringRecord>, usize) {
+    use crate::walker::export_timing;
+    // Sample hot-loop stages rather than calling into JS for every candidate.
+    // Raw sample milliseconds/counts below are not full-stage totals.
+    let started = export_timing::now();
+    let (mut queries, mut bounded) = (0usize, 0usize);
+    let (mut body_bytes, mut decoded_bytes) = (0u64, 0u64);
+    let (mut mask_ms, mut body_ms, mut decode_ms, mut push_ms) = (0.0, 0.0, 0.0, 0.0);
+    let (mut mask_samples, mut body_samples, mut decode_samples) = (0usize, 0usize, 0usize);
     let mut out = Vec::new();
     let mut candidates = RecordCandidates::default();
-    let mut i = 0usize;
+    let mut i = start;
     while i + 8 < decomp.len() {
         // Every offset the checks below accept has its count's two high
         // bytes and its first code unit's high byte zero. Offsets without
         // them are rejected one byte at a time, so jump past them.
-        let Some(next) = candidates.next(decomp, i) else {
-            break;
-        };
+        let sample_mask = queries % 4096 == 0;
+        let tick = if sample_mask { export_timing::now() } else { 0.0 };
+        let next = candidates.next(decomp, i);
+        queries += 1;
+        if sample_mask { mask_ms += export_timing::now() - tick; mask_samples += 1; }
+        let Some(next) = next else { break; };
+        if next >= end { break; }
         i = next;
         let tag = u32::from_le_bytes([decomp[i], decomp[i + 1], decomp[i + 2], decomp[i + 3]]);
         let cnt = u32::from_le_bytes([decomp[i + 4], decomp[i + 5], decomp[i + 6], decomp[i + 7]])
             as usize;
         if (1..=400).contains(&cnt) && i + 8 + 2 * cnt <= decomp.len() {
+            bounded += 1;
+            body_bytes += (2 * cnt) as u64;
             let body = &decomp[i + 8..i + 8 + 2 * cnt];
             // Screen on the raw code units before decoding. Every char an
             // accepted record can hold is ASCII (see `is_printable_ascii_utf16le`),
@@ -159,23 +177,36 @@ pub fn extract_string_records(decomp: &[u8]) -> Vec<StringRecord> {
             // that happened to land in 1..=400 — which binary data does at
             // a large fraction of offsets — is rejected on its first code
             // unit instead of after a full decode and heap allocation.
-            if is_printable_ascii_utf16le(body) {
+            let tick = if sample_mask { export_timing::now() } else { 0.0 };
+            let printable = is_printable_ascii_utf16le(body);
+            if sample_mask { body_ms += export_timing::now() - tick; body_samples += 1; }
+            if printable {
+                let sample_decode = out.len() % 256 == 0;
+                let tick = if sample_decode { export_timing::now() } else { 0.0 };
                 let (cow, _, _) = UTF_16LE.decode(body);
                 let text = cow.into_owned();
+                let value = text.trim_end_matches(&['\0', '/', ' ', '\t'] as &[_]).to_string();
+                decoded_bytes += body.len() as u64;
+                if sample_decode { decode_ms += export_timing::now() - tick; decode_samples += 1; }
+                let tick = if sample_decode { export_timing::now() } else { 0.0 };
                 out.push(StringRecord {
                     offset: i,
                     tag,
-                    value: text
-                        .trim_end_matches(&['\0', '/', ' ', '\t'] as &[_])
-                        .to_string(),
+                    value,
                 });
+                if sample_decode { push_ms += export_timing::now() - tick; }
                 i += 8 + 2 * cnt;
                 continue;
             }
         }
         i += 1;
     }
-    out
+    let total_ms = export_timing::now() - started;
+    export_timing::mark(&format!(
+        "partition/string-records/scan-stats bytes={} records={} candidate_queries={queries} bounded_candidates={bounded} body_candidate_bytes={body_bytes} decoded_utf16_bytes={decoded_bytes} total_ms={total_ms:.3} mask_sample_ms={mask_ms:.3} mask_samples={mask_samples} body_sample_ms={body_ms:.3} body_samples={body_samples} decode_trim_sample_ms={decode_ms:.3} decode_samples={decode_samples} vector_push_sample_ms={push_ms:.3} vector_push_samples={decode_samples}",
+        decomp.len(), out.len(),
+    ));
+    (out, i)
 }
 
 /// The offsets where a string record could start. The `u32` count at `+4`
@@ -202,9 +233,9 @@ impl RecordCandidates {
     fn next(&mut self, buf: &[u8], from: usize) -> Option<usize> {
         const LOW7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
         // One bit per byte of `word`, set where the byte is zero.
-        let zero_bits = |word: u64| -> u128 {
+        let zero_bits = |word: u64| -> u64 {
             let high = !((word & LOW7).wrapping_add(LOW7) | word | LOW7);
-            u128::from((high >> 7).wrapping_mul(0x0102_0408_1020_4080) >> 56)
+            (high >> 7).wrapping_mul(0x0102_0408_1020_4080) >> 56
         };
         let mut at = from;
         loop {
@@ -223,17 +254,27 @@ impl RecordCandidates {
             if at + 5 + 72 > buf.len() {
                 break;
             }
-            let (mut zeros, mut small) = (0u128, 0u128);
-            for word in 0..9 {
+            // COPIED FROM rvt-rs e56245f RecordCandidates: the same masks,
+            // kept in wasm's native i64 rather than emulated u128 shifts.
+            // Only the zero mask needs four bits beyond this 64-offset block.
+            let (mut zeros, mut small) = (0u64, 0u64);
+            for word in 0..8 {
                 let first = at + 5 + 8 * word;
                 let bytes: [u8; 8] = buf[first..first + 8].try_into().expect("8 bytes");
                 let value = u64::from_le_bytes(bytes);
                 zeros |= zero_bits(value) << (8 * word);
                 small |= zero_bits(value & !0x0101_0101_0101_0101) << (8 * word);
             }
+            let tail = zero_bits(u64::from_le_bytes(
+                buf[at + 69..at + 77].try_into().expect("8 bytes"),
+            ));
             self.start = Some(at);
             // Bit j is byte at + 5 + j: +5 small, +6 +7 zero, +8 not, +9 zero.
-            self.hits = (small & (zeros >> 1) & (zeros >> 2) & !(zeros >> 3) & (zeros >> 4)) as u64;
+            self.hits = small
+                & ((zeros >> 1) | (tail << 63))
+                & ((zeros >> 2) | (tail << 62))
+                & !((zeros >> 3) | (tail << 61))
+                & ((zeros >> 4) | (tail << 60));
         }
         // The last few offsets, one at a time.
         while at + 9 < buf.len() {
@@ -296,21 +337,166 @@ pub fn string_records_from_partitions(rf: &mut crate::RevitFile) -> Result<Vec<S
 pub(crate) fn extract_partition_string_records(
     rf: &mut crate::RevitFile,
 ) -> Result<Vec<StringRecord>> {
+    crate::walker::export_timing::mark("partition/string-records/source/start");
     let partition_name = rf
         .partition_stream_name()
         .ok_or_else(|| crate::Error::StreamNotFound("no Partitions/NN stream".into()))?;
-    let inflated = rf.inflated_partition(&partition_name)?;
-    // Concatenate all gzip chunks with an FF-sentinel separator so the
-    // extractor sees clear boundaries between them (in case record scans
-    // cross chunks accidentally).
-    let sep = [0xFFu8; 16];
-    let mut joined =
-        Vec::with_capacity(inflated.bytes().len() + sep.len() * inflated.chunk_count());
-    for (i, c) in inflated.chunks().enumerate() {
-        if i > 0 {
-            joined.extend_from_slice(&sep);
+    crate::walker::export_timing::mark("partition/string-records/source/end");
+    let inflated = rf.inflated_partition_for_strings(&partition_name)?;
+    crate::walker::export_timing::mark("partition/string-records/scan/start");
+    let records = extract_segmented_string_records(inflated.chunks());
+    crate::walker::export_timing::mark(&format!("partition/string-records/scan/end bytes={} records={}",
+        inflated.bytes().len() + 16 * inflated.chunk_count().saturating_sub(1), records.len()));
+    Ok(records)
+}
+
+fn extract_segmented_string_records<'a>(chunks: impl Iterator<Item = &'a [u8]>) -> Vec<StringRecord> {
+    let mut out = Vec::new();
+    let mut base = 0;
+    for (index, chunk) in chunks.enumerate() {
+        let mut start = 0;
+        if index > 0 {
+            base += 16;
+            // COPIED FROM rvt-rs e56245f's joined scan: a count or printable
+            // body cannot cross the FF separator, but up to four tag bytes
+            // may lie in its tail. Stage only those starts and their largest
+            // possible record (8 + 2 * 400 bytes), never the whole partition.
+            let mut seam = [0xff; 4 + 8 + 2 * 400];
+            let length = chunk.len().min(seam.len() - 4);
+            seam[4..4 + length].copy_from_slice(&chunk[..length]);
+            let (records, cursor) = extract_string_records_range(&seam[..4 + length], 0, 4);
+            out.extend(records.into_iter().map(|mut record| {
+                record.offset += base - 4;
+                record
+            }));
+            start = cursor.saturating_sub(4);
         }
-        joined.extend_from_slice(c);
+        let (records, _) = extract_string_records_range(chunk, start, chunk.len());
+        out.extend(records.into_iter().map(|mut record| {
+            record.offset += base;
+            record
+        }));
+        base += chunk.len();
     }
-    Ok(extract_string_records(&joined))
+    out
+}
+
+#[cfg(test)]
+mod string_records_t10_tests {
+    use super::*;
+
+    fn reference(buf: &[u8]) -> Vec<(usize, u32, String)> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at + 8 < buf.len() {
+            let tag = u32::from_le_bytes(buf[at..at + 4].try_into().unwrap());
+            let count = u32::from_le_bytes(buf[at + 4..at + 8].try_into().unwrap()) as usize;
+            if (1..=400).contains(&count) && at + 8 + 2 * count <= buf.len() {
+                let body = &buf[at + 8..at + 8 + 2 * count];
+                if is_printable_ascii_utf16le(body) {
+                    let (text, _, _) = UTF_16LE.decode(body);
+                    out.push((at, tag, text.trim_end_matches(&['\0', '/', ' ', '\t'] as &[_]).to_string()));
+                    at += 8 + 2 * count;
+                    continue;
+                }
+            }
+            at += 1;
+        }
+        out
+    }
+
+    fn assert_equivalent(buf: &[u8]) {
+        let actual: Vec<_> = extract_string_records(buf).into_iter()
+            .map(|record| (record.offset, record.tag, record.value)).collect();
+        assert_eq!(actual, reference(buf));
+        // Also check offsets rejected by the body test, every block edge,
+        // and arbitrary forward cursor jumps after an accepted record.
+        let mut candidates = RecordCandidates::default();
+        for from in 0..buf.len() {
+            let expected = (from..buf.len().saturating_sub(9)).find(|&at| {
+                buf[at + 5] <= 1 && buf[at + 6] == 0 && buf[at + 7] == 0
+                    && buf[at + 8] != 0 && buf[at + 9] == 0
+            });
+            assert_eq!(candidates.next(buf, from), expected, "from={from}");
+        }
+    }
+
+    fn record(buf: &mut Vec<u8>, count: u32, unit: u16) {
+        buf.extend(7u32.to_le_bytes());
+        buf.extend(count.to_le_bytes());
+        for _ in 0..count { buf.extend(unit.to_le_bytes()); }
+    }
+
+    #[test]
+    fn segmented_chunks_equal_joined_records_and_offsets() {
+        for padding in 0..80 {
+            let mut first = vec![0xff; padding];
+            record(&mut first, 2, 65);
+            // This record would span the chunks without the FF separator.
+            record(&mut first, 3, 66);
+            let second = first.split_off(first.len() - 2);
+            for tag_prefix in 0..=4 {
+                let mut next = second.clone();
+                next.extend([0xff; 80]);
+                record(&mut next, 2, 90);
+                // Count/body at chunk start can form a record whose tag is
+                // partly or wholly in the separator. Preserve that record.
+                let mut boundary = Vec::new();
+                record(&mut boundary, 2, 67);
+                boundary.drain(..tag_prefix);
+                boundary.extend(&next);
+                let mut joined = first.clone();
+                joined.extend([0xff; 16]);
+                joined.extend(&boundary);
+                let tuples = |records: Vec<StringRecord>| records.into_iter()
+                    .map(|r| (r.offset, r.tag, r.value)).collect::<Vec<_>>();
+                let expected = tuples(extract_string_records(&joined));
+                assert!(expected.iter().any(|(_, _, value)| value == "AA"));
+                assert!(expected.iter().any(|(_, _, value)| value == "ZZ"));
+                assert!(!expected.iter().any(|(_, _, value)| value == "BBB"));
+                assert_eq!(tuples(extract_segmented_string_records([first.as_slice(), boundary.as_slice()].into_iter())),
+                    expected, "padding={padding} tag_prefix={tag_prefix}");
+            }
+        }
+        // Empty chunks still contribute separators, including leading ones.
+        let mut record_bytes = Vec::new();
+        record(&mut record_bytes, 400, 68);
+        let mut joined = vec![0xff; 32];
+        joined.extend(&record_bytes[4..]);
+        let actual = extract_segmented_string_records([&[][..], &[][..], &record_bytes[4..]].into_iter());
+        assert_eq!(serde_json::to_string(&actual).unwrap(),
+            serde_json::to_string(&extract_string_records(&joined)).unwrap());
+    }
+
+    #[test]
+    fn block_edges_lengths_trimming_and_invalid_utf16_equal_byte_scan() {
+        for padding in 0..80 {
+            let mut buf = vec![0xff; padding];
+            for (count, unit) in [(1, 65), (255, 32), (256, 9), (400, 47),
+                (401, 66), (1, 0), (1, 0xd800), (1, 0xff), (1, 10)] {
+                record(&mut buf, count, unit);
+            }
+            buf.extend([0xff; 16]);
+            record(&mut buf, 2, 90);
+            // Full byte-scan parity includes adjacent records and EOF bodies.
+            let actual: Vec<_> = extract_string_records(&buf).into_iter()
+                .map(|record| (record.offset, record.tag, record.value)).collect();
+            assert_eq!(actual, reference(&buf), "padding={padding}");
+        }
+    }
+
+    #[test]
+    fn candidate_masks_equal_predicate_for_dense_sparse_and_short_buffers() {
+        let mut state = 0x1234_5678u32;
+        for length in 0..256 {
+            let mut buf = Vec::new();
+            for _ in 0..length {
+                state ^= state << 13; state ^= state >> 17; state ^= state << 5;
+                buf.push(match state & 7 { 0..=3 => 0, 4 => 1, _ => (state >> 8) as u8 });
+            }
+            assert_equivalent(&buf);
+            assert_equivalent(&vec![0; length]);
+            assert_equivalent(&vec![0xff; length]);
+        }
+    }
 }

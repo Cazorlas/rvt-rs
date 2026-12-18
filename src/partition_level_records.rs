@@ -871,6 +871,18 @@ fn level_records(
     revit_version: u32,
     declared_ids: &BTreeSet<u32>,
 ) -> Vec<PartitionLevelRecord> {
+    crate::walker::export_timing::mark("partition/level-records/cold-start");
+    let records = level_records_measured(rf, revit_version, declared_ids);
+    crate::walker::export_timing::mark(&format!("partition/level-records cache_hit=false records={}", records.len()));
+    records
+}
+
+// Timing wrapper only: preserve the current uncached scan and all early returns.
+fn level_records_measured(
+    rf: &mut RevitFile,
+    revit_version: u32,
+    declared_ids: &BTreeSet<u32>,
+) -> Vec<PartitionLevelRecord> {
     if crate::partition_element_records_2023::is_32bit_release(revit_version) {
         let Some((full, header_tag)) = crate::partition_element_records_2023::record_marker(rf)
         else {
@@ -914,12 +926,17 @@ fn level_records(
         };
         let buf = inflated.bytes();
         let chain = crate::partition_element_records::partition_record_chain(buf, &bbox_marker);
+        let before = records.len();
         records.extend(find_level_records_with(
             &stream,
             buf,
             declared_ids,
             &marker,
             &chain,
+        ));
+        crate::walker::export_timing::mark(&format!(
+            "partition/level-records/stream bytes={} chain_records={} levels={} declared_ids={}",
+            buf.len(), chain.len(), records.len() - before, declared_ids.len(),
         ));
     }
     records
