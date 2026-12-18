@@ -197,14 +197,27 @@ pub fn detect_layout(d: &[u8]) -> ElemTableLayout {
             return None;
         }
         let (element_id_at, _, _) = record_fields(stride)?;
-        let mut previous = None;
-        let mut rises = 0;
-        for k in 0..count {
-            let id = u32_at(d, RECORDS_ORIGIN + k * stride + element_id_at)?;
-            if previous.is_some_and(|p| id > p) {
-                rises += 1;
+        // PAPER PATCH (W-42): on 28 bytes, Revit 2023's own writer puts the element's own id at +0 and the
+        // original id at +4 (measured with Revit 2023, T115 of Paper.RvtConvert); where the two differ the
+        // +4 field falls below its predecessor, so accept either field as the rising one.
+        let candidates: &[usize] = if stride == 28 { &[element_id_at, 0] } else { &[element_id_at] };
+        let rises_at = |at: usize| -> Option<usize> {
+            let mut previous = None;
+            let mut rises = 0;
+            for k in 0..count {
+                let id = u32_at(d, RECORDS_ORIGIN + k * stride + at)?;
+                if previous.is_some_and(|p| id > p) {
+                    rises += 1;
+                }
+                previous = Some(id);
             }
-            previous = Some(id);
+            Some(rises)
+        };
+        let mut rises = rises_at(candidates[0])?;
+        for &at in &candidates[1..] {
+            if rises + 1 != count {
+                rises = rises_at(at)?;
+            }
         }
         Some((rises, d.len() - end))
     };
