@@ -13,7 +13,7 @@ publish = false  # Built by wasm-pack into viewer/pkg, not published.
 [lib]
 # wasm-pack's output names come from `--out-name rvt`, so the viewer still
 # loads `pkg/rvt.js` and `pkg/rvt_bg.wasm`.
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 rvt = { path = ".." }
