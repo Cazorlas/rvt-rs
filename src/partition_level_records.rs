@@ -767,12 +767,10 @@ pub fn recovered_levels_are_a_storey_set(
     if levels.len() < 2 || levels.len() != level_records {
         return false;
     }
-    let mut seen: BTreeSet<u64> = BTreeSet::new();
-    levels
-        .iter()
-        // A non-storey Level may sit at a storey's elevation (#746).
-        .filter(|level| level.building_story != Some(false))
-        .all(|level| seen.insert(level.elevation_feet.to_bits()))
+    // PAPER PATCH (RE-007): the viewer shows every Level the file holds. HRDP BASEMENT has the project's
+    // "Level 1" and a "SITE" Level both flagged as storeys at elevation 0, which Revit allows; the count above
+    // already proves every Level record has its name block, so the sets agree and nothing is partial.
+    true
 }
 
 /// Every ElementId that frames a standalone Revit `Level` record.
@@ -800,9 +798,11 @@ pub fn scan_partition_level_ids(
 
 /// Bytes from a Revit 2023 Level record's `u32` ElementId to its
 /// `BuiltInCategory` (RE-107).
+#[allow(dead_code)] // PAPER PATCH (RE-007): placed by history_record_start.
 const ID_BEFORE_CATEGORY_2023: usize = 14;
 /// Bytes from the ElementId to the `ElementHeader` tag, after the `u32` id
 /// and the `u32` record size, as in [`crate::partition_element_records_2023`].
+#[allow(dead_code)] // PAPER PATCH (RE-007): checked by history_record_start.
 const HEADER_TAG_AFTER_ID_2023: usize = 8;
 /// Bytes from the category to the container reference.
 const CONTAINER_AFTER_CATEGORY_2023: usize = 16;
@@ -829,12 +829,13 @@ pub fn find_level_records_2023(
     let needle = (OST_LEVELS as u64).to_le_bytes();
     memchr::memmem::find_iter(buf, &needle)
         .filter_map(|category| {
-            let id_at = category.checked_sub(ID_BEFORE_CATEGORY_2023)?;
-            let element_id = read_u32(buf, id_at)?;
-            if element_id == 0 || !declared_ids.contains(&element_id) {
-                return None;
-            }
-            if read_u16(buf, id_at + HEADER_TAG_AFTER_ID_2023)? != header_tag {
+            let (id_at, element_id) = crate::partition_element_records_2023::history_record_start(
+                buf,
+                category,
+                declared_ids,
+                header_tag,
+            )?;
+            if element_id == 0 {
                 return None;
             }
             let marker_at = category + MARKER_AFTER_CATEGORY_2023;

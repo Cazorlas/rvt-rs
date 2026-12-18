@@ -101,6 +101,7 @@ pub fn schema_tags(revit_version: u32) -> Option<SchemaTags32> {
 }
 
 /// Bytes from the ElementId to the marker.
+#[allow(dead_code)] // PAPER PATCH (RE-007): the id is placed from the history count, see history_record_start.
 const ID_BEFORE_MARKER: usize = 52;
 /// Bytes from the `BuiltInCategory` to the marker.
 const CATEGORY_BEFORE_MARKER: usize = 38;
@@ -170,6 +171,47 @@ pub fn scan_records(rf: &mut RevitFile, revit_version: u32) -> Vec<PartitionElem
     out
 }
 
+/// Bytes of one `m_historyMap` entry in a 2023 chain header (RE-007).
+const HISTORY_ENTRY_BYTES: usize = 14;
+/// Bytes from the ElementId to the `m_historyMap` entry count: the `u32` id, the `u32` size and the `u16`
+/// `ElementHeader` tag.
+const HISTORY_COUNT_AFTER_ID: usize = 10;
+/// Most entries read; the largest measured on real project files is 50.
+const MAX_HISTORY_ENTRIES: usize = 256;
+
+/// PAPER PATCH (RE-007): where the 2023 record whose `BuiltInCategory` is at `category_at` begins, and its
+/// ElementId. The header is `[id][size][ElementHeader tag][count]` followed by `count` entries of
+/// [`HISTORY_ENTRY_BYTES`], then the category, so the id lies `14 + 14 * count` bytes before it. The count is
+/// written inside the header, so the start is the one whose own count says so, whose tag is the schema's
+/// `ElementHeader` and whose id the file declares.
+pub fn history_record_start(
+    buf: &[u8],
+    category_at: usize,
+    declared: &BTreeSet<u32>,
+    header_tag: u16,
+) -> Option<(usize, u32)> {
+    for entries in 0..=MAX_HISTORY_ENTRIES {
+        let Some(id_at) = category_at.checked_sub(HISTORY_COUNT_AFTER_ID + 4 + entries * HISTORY_ENTRY_BYTES)
+        else {
+            break;
+        };
+        let word = |at: usize, len: usize| buf.get(at..at + len);
+        let Some(count) = word(id_at + HISTORY_COUNT_AFTER_ID, 4) else { continue };
+        if u32::from_le_bytes(count.try_into().ok()?) as usize != entries {
+            continue;
+        }
+        let Some(tag) = word(id_at + HEADER_TAG_AFTER_ID, 2) else { continue };
+        if u16::from_le_bytes(tag.try_into().ok()?) != header_tag {
+            continue;
+        }
+        let element_id = u32::from_le_bytes(word(id_at, 4)?.try_into().ok()?);
+        if declared.contains(&element_id) {
+            return Some((id_at, element_id));
+        }
+    }
+    None
+}
+
 /// Decode the 2023 record whose marker is at `at`.
 fn decode_at_marker(
     stream: &str,
@@ -178,16 +220,8 @@ fn decode_at_marker(
     declared: &BTreeSet<u32>,
     header_tag: u16,
 ) -> Option<PartitionElementRecord> {
-    let id_at = at.checked_sub(ID_BEFORE_MARKER)?;
-    let element_id = u32::from_le_bytes(buf.get(id_at..id_at + 4)?.try_into().ok()?);
-    if !declared.contains(&element_id) {
-        return None;
-    }
-    let tag_at = id_at + HEADER_TAG_AFTER_ID;
-    if u16::from_le_bytes(buf.get(tag_at..tag_at + 2)?.try_into().ok()?) != header_tag {
-        return None;
-    }
-    let category_at = at - CATEGORY_BEFORE_MARKER;
+    let category_at = at.checked_sub(CATEGORY_BEFORE_MARKER)?;
+    let (id_at, element_id) = history_record_start(buf, category_at, declared, header_tag)?;
     let builtin_category =
         i64::from_le_bytes(buf.get(category_at..category_at + 8)?.try_into().ok()?);
     if !(BUILTIN_CATEGORY_MIN..=BUILTIN_CATEGORY_MAX).contains(&builtin_category) {
