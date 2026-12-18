@@ -69,6 +69,18 @@ impl Mesh {
     }
 }
 
+/// PAPER (X-03): a solid boolean the host provides. `a` and `b` are closed, outward-wound meshes in the same space;
+/// `None` means the kernel cannot do this one (the caller keeps its old reading).
+pub trait BooleanKernel: Send + Sync {
+    fn apply(&self, op: IfcBooleanOp, a: &Mesh, b: &Mesh) -> Option<Mesh>;
+}
+
+static BOOLEAN_KERNEL: std::sync::OnceLock<Box<dyn BooleanKernel>> = std::sync::OnceLock::new();
+
+/// Register the process's boolean kernel; the first one wins. `false` when one is already set.
+pub fn set_boolean_kernel(kernel: Box<dyn BooleanKernel>) -> bool {
+    BOOLEAN_KERNEL.set(kernel).is_ok()
+}
 /// What an element's body is, in the STEP writer's order of precedence.
 #[derive(Debug, Clone, Copy)]
 pub enum Body<'a> {
@@ -944,8 +956,17 @@ pub fn solid_mesh(shape: &SolidShape) -> Option<Mesh> {
             operand_b,
         } => {
             let mut mesh = solid_mesh(operand_a)?;
+            let other = solid_mesh(operand_b);
+            // PAPER (X-03): the host registers a boolean kernel (the editor registers Manifold); with none, or when it
+            // refuses the operands (not closed, not finite), the old reading stays: a union adds the second body, a
+            // difference or an intersection draws the first.
+            if let (Some(kernel), Some(b)) = (BOOLEAN_KERNEL.get(), other.as_ref()) {
+                if let Some(result) = kernel.apply(*op, &mesh, b) {
+                    return Some(result);
+                }
+            }
             if matches!(op, IfcBooleanOp::Union) {
-                if let Some(other) = solid_mesh(operand_b) {
+                if let Some(other) = other {
                     mesh.append(other);
                 }
             }
