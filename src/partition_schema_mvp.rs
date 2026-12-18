@@ -1739,6 +1739,7 @@ fn attach_original_symbols<const N: usize>(
             .find(|class| class.name == name)
             .map(|class| u32::from(class.tag))
     };
+    crate::walker::export_timing::mark("partition/original-symbols/schema-ready");
     let Some(element_tag) = tag_of("GElement") else {
         return;
     };
@@ -1763,6 +1764,10 @@ fn attach_original_symbols<const N: usize>(
         let Ok(objects) = rf.partition_data_objects(&stream) else {
             continue;
         };
+        crate::walker::export_timing::mark(&format!(
+            "partition/original-symbols stream={stream} bytes={} objects={} requested_instances={}",
+            buf.len(), objects.len(), instances.len(),
+        ));
         for &(p, object) in objects.iter() {
             let class = object.class & 0xffff;
             if symbol_tags.contains(&class) {
@@ -5129,11 +5134,19 @@ fn attach_mep_systems(
     if systems.is_empty() {
         return;
     }
+    crate::walker::export_timing::mark("partition/mep-systems/scan-ready");
+    let by_member = pms::member_index(&systems);
+    let element_count: usize = groups.iter().map(|group| group.len()).sum();
+    crate::walker::export_timing::mark(&format!(
+        "partition/mep-systems/index elements={element_count} systems={} previous_membership_checks={} membership_edges={}",
+        systems.len(), element_count.saturating_mul(systems.len()),
+        by_member.values().map(Vec::len).sum::<usize>(),
+    ));
     for element in groups.into_iter().flat_map(|elements| elements.iter_mut()) {
         let Some(id) = element.id else {
             continue;
         };
-        for system in systems.iter().filter(|system| system.members.contains(&id)) {
+        for system in by_member.get(&id).into_iter().flatten().map(|&index| &systems[index]) {
             element.fields.push((
                 format!("{MEP_SYSTEM_FIELD_PREFIX}{}", system.id),
                 InstanceField::String(system.name.clone().unwrap_or_default()),

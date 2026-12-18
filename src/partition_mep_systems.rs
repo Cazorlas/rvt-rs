@@ -97,6 +97,17 @@ fn circuit_number(object: &[u8]) -> Option<String> {
 /// Every MEP system in the file, with its members among `elements`. A system
 /// whose objects in two streams disagree on its name keeps no name. Empty for
 /// a release before 2024 or a schema with none of [`SYSTEM_CLASSES`].
+// COPIED FROM rvt-rs e56245f partition_schema_mvp.rs: invert membership,
+// preserving system iteration order and including every membership once.
+pub(crate) fn member_index(systems: &[MepSystem]) -> BTreeMap<u32, Vec<usize>> {
+    let mut by_member: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    for (index, system) in systems.iter().enumerate() {
+        for &member in &system.members {
+            by_member.entry(member).or_default().push(index);
+        }
+    }
+    by_member
+}
 pub fn scan_mep_systems(
     rf: &mut RevitFile,
     revit_version: u32,
@@ -123,8 +134,11 @@ pub fn scan_mep_systems(
             continue;
         };
         let buf = inflated.bytes();
+        let mut tag_hits = 0usize;
+        let mut verified = 0usize;
         for (&tag, class) in &tags {
             for hit in memchr::memmem::find_iter(buf, &tag.to_le_bytes()) {
+                tag_hits += 1;
                 let Some(p) = hit.checked_sub(16) else {
                     continue;
                 };
@@ -134,6 +148,7 @@ pub fn scan_mep_systems(
                 if object.class & 0xffff != tag {
                     continue;
                 }
+                verified += 1;
                 let name = if class == "RbsElectricalSystem" {
                     circuit_number(&buf[p..object.end])
                 } else {
@@ -159,7 +174,9 @@ pub fn scan_mep_systems(
                     });
             }
         }
+        crate::walker::export_timing::mark(&format!("partition/mep-system-tags bytes={} tags={} tag_hits={tag_hits} verified={verified}", buf.len(), tags.len()));
     }
+    crate::walker::export_timing::mark("partition/mep-systems/discovery-done");
     // B70: one pass per stream over the objects of `elements`, looking in each
     // payload for a system's id, instead of a backward search for the object
     // around every place a system's id occurs.
@@ -174,10 +191,14 @@ pub fn scan_mep_systems(
         let Ok(objects) = rf.partition_data_objects(stream) else {
             continue;
         };
+        let mut payload_bytes = 0usize;
+        let mut objects_visited = 0usize;
         for &(p, object) in objects.iter() {
             if !elements.contains(&object.element_id) {
                 continue;
             }
+            objects_visited += 1;
+            payload_bytes += object.end - (p + DATA_OBJECT_HEADER);
             for word in buf[p + DATA_OBJECT_HEADER..object.end].windows(4) {
                 let id = u32::from_le_bytes(word.try_into().expect("4 bytes"));
                 if !(low..=high).contains(&id) || id == object.element_id {
@@ -188,9 +209,29 @@ pub fn scan_mep_systems(
                 }
             }
         }
+        crate::walker::export_timing::mark(&format!("partition/mep-system-members bytes={payload_bytes} objects={objects_visited}"));
     }
     for system in systems.values_mut() {
         system.name = names.remove(&system.id).flatten();
     }
     Ok(systems.into_values().collect())
+}
+
+#[cfg(test)]
+mod member_index_tests {
+    use super::*;
+    #[test]
+    fn inverse_membership_matches_original_filter_order_for_shared_missing_and_duplicate_elements() {
+        let systems = vec![
+            MepSystem { id: 99, class: "A".into(), name: Some("first".into()), members: BTreeSet::from([4, 7]) },
+            MepSystem { id: 11, class: "B".into(), name: None, members: BTreeSet::from([7]) },
+            MepSystem { id: 55, class: "C".into(), name: Some("third".into()), members: BTreeSet::from([4, 7, 8]) },
+        ];
+        let index = member_index(&systems);
+        for id in [4, 7, 8, 99, 7] {
+            let old: Vec<_> = systems.iter().filter(|s| s.members.contains(&id)).map(|s| (s.id, s.name.clone())).collect();
+            let new: Vec<_> = index.get(&id).into_iter().flatten().map(|&i| (systems[i].id, systems[i].name.clone())).collect();
+            assert_eq!(new, old);
+        }
+    }
 }

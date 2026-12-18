@@ -115,6 +115,9 @@ pub struct RevitFile {
     /// Memoised native extraction preamble (B82): each native consumer read
     /// the schema, the element index and the increments again.
     native_preamble: Option<Arc<crate::native_document::Preamble>>,
+    // Immutable file: cache only small schema/material results, never group bytes.
+    schema_classes_cache: Option<crate::formats::SchemaClasses>,
+    pub(crate) type_material_names_cache: std::collections::BTreeMap<u32, std::collections::BTreeMap<u32, Vec<String>>>,
 }
 
 /// A partition stream's data objects, each at its offset (RE-153).
@@ -256,6 +259,8 @@ impl RevitFile {
             walk: None,
             data_objects: std::collections::HashMap::new(),
             native_preamble: None,
+            schema_classes_cache: None,
+            type_material_names_cache: std::collections::BTreeMap::new(),
         })
     }
 
@@ -289,12 +294,14 @@ impl RevitFile {
     /// memoised (B80).
     pub fn partition_data_objects(&mut self, name: &str) -> Result<PartitionDataObjects> {
         if let Some(cached) = self.data_objects.get(name) {
+            crate::walker::export_timing::mark(&format!("data-objects/cache-hit stream={name} objects={}", cached.len()));
             return Ok(Arc::clone(cached));
         }
         let inflated = self.inflated_partition(name)?;
         let objects = Arc::new(crate::partition_room_parameters::data_objects(
             inflated.bytes(),
         ));
+        crate::walker::export_timing::mark(&format!("data-objects/cache-miss stream={name} bytes={} objects={}", inflated.bytes().len(), objects.len()));
         self.data_objects
             .insert(name.to_string(), Arc::clone(&objects));
         Ok(objects)
@@ -579,9 +586,18 @@ impl RevitFile {
     /// Every class of the embedded schema with its serialization tag, read by
     /// the schema grammar ([`crate::formats::schema_classes`], #154).
     pub fn schema_classes(&mut self) -> Result<crate::formats::SchemaClasses> {
+        if let Some(classes) = &self.schema_classes_cache {
+            crate::walker::export_timing::mark("schema-classes/cache-hit");
+            return Ok(classes.clone());
+        }
         let bytes = self.read_stream(FORMATS_LATEST)?;
+        crate::walker::export_timing::mark("schema-classes/read");
         let decompressed = compression::inflate_stream_at(FORMATS_LATEST, &bytes, 0)?;
-        Ok(crate::formats::schema_classes(&decompressed))
+        crate::walker::export_timing::mark("schema-classes/inflate");
+        let classes = crate::formats::schema_classes(&decompressed);
+        crate::walker::export_timing::mark("schema-classes/parse");
+        self.schema_classes_cache = Some(classes.clone());
+        Ok(classes)
     }
 
     /// Find the version-specific `Partitions/NN` stream name.
@@ -813,4 +829,25 @@ fn png_iend_exclusive_end(png: &[u8]) -> Option<usize> {
         return Some(crc_end);
     }
     None
+}
+
+#[cfg(test)]
+mod schema_cache_tests {
+    use super::*;
+    use std::io::Write;
+    #[test]
+    fn schema_cache_matches_grammar_result_and_returns_independent_copies() {
+        let raw = vec![0u8; 64];
+        let expected = crate::formats::schema_classes(&raw);
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gzip.write_all(&raw).unwrap(); let bytes = gzip.finish().unwrap();
+        let mut cfb = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+        cfb.create_storage("Formats").unwrap();
+        cfb.create_stream("Formats/Latest").unwrap().write_all(&bytes).unwrap();
+        let mut file = RevitFile::open_bytes(cfb.into_inner().into_inner()).unwrap();
+        let mut first = file.schema_classes().unwrap(); assert_eq!(first, expected);
+        first.stopped = Some("caller mutation".into());
+        assert_eq!(file.schema_classes().unwrap(), expected);
+        assert!(file.schema_classes_cache.is_some());
+    }
 }

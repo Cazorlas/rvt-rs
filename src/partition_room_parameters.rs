@@ -348,7 +348,13 @@ pub fn data_objects(buf: &[u8]) -> Vec<(usize, DataObject)> {
     let u32_at = |p: usize| u32::from_le_bytes(buf[p..p + 4].try_into().expect("4 bytes"));
     let mut out = Vec::new();
     let mut p = 0;
+    let zeros = memchr::memmem::Finder::new(&[0; 4]);
     while p + DATA_OBJECT_HEADER <= buf.len() {
+        // COPIED FROM rvt-rs e56245f: same first verified object and skip-to-end
+        // policy. Skip impossible headers with the existing zero-word invariant.
+        let Some(delta) = zeros.find(&buf[p + 4..]) else { break; };
+        p += delta;
+        if p + DATA_OBJECT_HEADER > buf.len() { break; }
         let size = u32_at(p + 12) as usize;
         // On a 32-bit target a size read from arbitrary bytes can carry the
         // end past `usize::MAX` (#836); such an object cannot be in `buf`.
@@ -873,6 +879,30 @@ pub fn scan_room_parameter_entries(
         }
     }
     found.into_values()
+}
+
+#[cfg(test)]
+mod object_prefilter_tests {
+    use super::*;
+    #[test]
+    fn zero_prefilter_equals_bytewise_scanner_with_nested_and_invalid_objects() {
+        let mut buf = Vec::new();
+        let mut seed = 19u32;
+        for _ in 0..4096 { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); buf.push((seed >> 24) as u8); }
+        for id in [1u32, 2, 3] {
+            let payload = vec![id as u8; 73]; let size = payload.len() as u32 + 4; let class = 12u32;
+            let mut adler = simd_adler32::Adler32::new(); adler.write(&class.to_le_bytes()); adler.write(&payload);
+            for word in [id, 0, adler.finish(), size, class] { buf.extend(word.to_le_bytes()); }
+            buf.extend(payload); buf.extend(size.to_le_bytes()); buf.extend([0; 31]);
+        }
+        let mut reference = Vec::new(); let mut p = 0;
+        while p + DATA_OBJECT_HEADER <= buf.len() {
+            if let Some(object) = verified_data_object(&buf, p) { reference.push((p, object)); p = object.end; }
+            else { p += 1; }
+        }
+        assert_eq!(data_objects(&buf), reference);
+        for n in 0..40 { assert_eq!(data_objects(&buf[..n]), Vec::new()); }
+    }
 }
 
 #[cfg(test)]

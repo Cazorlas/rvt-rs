@@ -101,6 +101,7 @@ fn scan_partition_with(
         .collect();
     let mut out: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     let mut partial: BTreeSet<u32> = BTreeSet::new();
+    let mut scanned_bytes = 0usize;
     for (index, &(start, owner)) in blocks.iter().enumerate() {
         let end = blocks
             .get(index + 1)
@@ -109,6 +110,7 @@ fn scan_partition_with(
             .min(buf.len());
         let list = out.entry(owner).or_default();
         let mut at = start + layout.mark.len();
+        scanned_bytes += end.saturating_sub(at);
         while at + 4 <= end {
             if let Some(found) = map_at(buf, at, end, materials, layout.id_len) {
                 if found.partial {
@@ -132,6 +134,7 @@ fn scan_partition_with(
     // A type whose only maps are partial draws geometry in materials not
     // read here: leave it out rather than report it as drawing none (RE-84).
     out.retain(|owner, list| !list.is_empty() || !partial.contains(owner));
+    crate::walker::export_timing::mark(&format!("partition/material-map bytes={} blocks={} scan_bytes={scanned_bytes} owners={}", buf.len(), blocks.len(), out.len()));
     out
 }
 
@@ -193,6 +196,18 @@ fn map_at(
 /// map is present with no names (RE-84). Empty for a release whose
 /// element records are not decoded, or whose material names are not read.
 pub fn type_material_names(rf: &mut RevitFile, revit_version: u32) -> BTreeMap<u32, Vec<String>> {
+    if let Some(names) = rf.type_material_names_cache.get(&revit_version) {
+        crate::walker::export_timing::mark(&format!("partition/type-material-names cache_hit=true owners={}", names.len()));
+        return names.clone();
+    }
+    let names = compute_type_material_names(rf, revit_version);
+    crate::walker::export_timing::mark(&format!("partition/type-material-names cache_hit=false owners={}", names.len()));
+    rf.type_material_names_cache.insert(revit_version, names.clone());
+    names
+}
+// COPIED FROM rvt-rs e56245f partition_type_materials.rs: result unchanged;
+// the wrapper above shares it with unset_material_types for this immutable file.
+fn compute_type_material_names(rf: &mut RevitFile, revit_version: u32) -> BTreeMap<u32, Vec<String>> {
     if bbox_marker(revit_version).is_none() {
         return BTreeMap::new();
     }
@@ -318,6 +333,8 @@ pub fn unset_material_types(rf: &mut RevitFile, revit_version: u32) -> BTreeSet<
                 declared.contains(&id).then_some((at, id))
             })
             .collect();
+        let mut visited = 0usize;
+        let mut search_bytes = 0usize;
         for (index, &(start, owner)) in blocks.iter().enumerate() {
             if with_materials
                 .get(&owner)
@@ -330,10 +347,13 @@ pub fn unset_material_types(rf: &mut RevitFile, revit_version: u32) -> BTreeSet<
                 .map_or(buf.len(), |next| next.0.saturating_sub(BLOCK_LAYOUT.id_len))
                 .min(start + MAX_BLOCK_LEN)
                 .min(buf.len());
+            visited += 1;
+            search_bytes += end.saturating_sub(start + BLOCK_LAYOUT.mark.len());
             if opens_unset_map(buf, start + BLOCK_LAYOUT.mark.len(), end, &materials) {
                 out.insert(owner);
             }
         }
+        crate::walker::export_timing::mark(&format!("partition/unset-material-types bytes={} blocks={} visited={visited} search_bytes={search_bytes}", buf.len(), blocks.len()));
     }
     out
 }
@@ -388,4 +408,25 @@ pub fn type_material_names_32(
             resolved.map(|names| (owner, names))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod material_cache_tests {
+    use super::*;
+    fn file() -> RevitFile {
+        let cfb = cfb::CompoundFile::create(std::io::Cursor::new(Vec::new())).unwrap();
+        RevitFile::open_bytes(cfb.into_inner().into_inner()).unwrap()
+    }
+    #[test]
+    fn material_results_are_version_and_file_local_and_return_independent_copies() {
+        let mut file = file();
+        let expected = BTreeMap::from([(42, vec!["Concrete".to_owned()]), (43, vec![])]);
+        file.type_material_names_cache.insert(2024, expected.clone());
+        let mut copy = type_material_names(&mut file, 2024); copy.get_mut(&42).unwrap().clear();
+        assert_eq!(type_material_names(&mut file, 2024), expected);
+        assert!(type_material_names(&mut file, 2025).is_empty());
+        assert_eq!(file.type_material_names_cache.len(), 2);
+        let mut other = self::file();
+        assert!(type_material_names(&mut other, 2024).is_empty());
+    }
 }
