@@ -104,6 +104,12 @@ pub fn ruled_surface_point(g: &ObjectGraph, si: usize, u: f64, v: f64) -> Result
 
 #[derive(Debug, Clone)]
 pub enum Curve {
+    /// T6: GHermiteSpline, the cubic through saved (parameter, point, d point / d parameter) nodes
+    /// (floor 935216's curved edges).
+    Hermite {
+        nodes: Vec<(f64, Point, Point)>,
+        range: [f64; 2],
+    },
     Line {
         origin: Point,
         direction: Point,
@@ -158,11 +164,87 @@ impl Curve {
                     range: range(&o.fields["m_endParams"], "arc range")?,
                 })
             }
+            // T115: Revit stores a circle (equal axis lengths) as a GEllipse; it is the same arc.
+            "GEllipse" => {
+                let x = p(&o.fields["m_xVec"], "ellipse x basis")?;
+                let y = p(&o.fields["m_yVec"], "ellipse y basis")?;
+                let x_len = o.fields["m_xLen"].as_f64().context("ellipse x length")?;
+                let y_len = o.fields["m_yLen"].as_f64().context("ellipse y length")?;
+                ensure!(
+                    x_len.is_finite()
+                        && x_len > 0.
+                        && (x_len - y_len).abs() <= 1e-9 * x_len.max(1.)
+                        && (len(x) - 1.).abs() <= 1e-6
+                        && (len(y) - 1.).abs() <= 1e-6
+                        && dot(x, y).abs() <= 1e-6,
+                    "unsupported non-circular ellipse profile"
+                );
+                Ok(Self::Arc {
+                    center: p(&o.fields["m_center"], "ellipse center")?,
+                    x,
+                    y,
+                    radius: x_len,
+                    range: range(&o.fields["m_endParams"], "ellipse range")?,
+                })
+            }
+            "GHermiteSpline" => {
+                ensure!(o.fields["m_Periodic"] == false, "periodic Hermite profile");
+                let nodes = o.fields["m_NodeArray"]
+                    .as_array()
+                    .context("spline nodes")?
+                    .iter()
+                    .map(|n| {
+                        Ok((
+                            n["m_iParametr"].as_f64().context("spline parameter")?,
+                            p(&n["m_iPoint"], "spline point")?,
+                            p(&n["m_iTangent"], "spline tangent")?,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let range = range(&o.fields["m_endParams"], "spline range")?;
+                ensure!(
+                    nodes.len() >= 2
+                        && nodes.windows(2).all(|w| w[1].0 > w[0].0)
+                        && range[0] >= nodes[0].0 - 1e-9
+                        && range[1] <= nodes[nodes.len() - 1].0 + 1e-9,
+                    "invalid spline nodes"
+                );
+                Ok(Self::Hermite { nodes, range })
+            }
             name => bail!("unsupported parametric profile curve {name}"),
         }
     }
+    /// T6: pieces needed for `chord` error: max |second derivative| (linear inside a span) * step^2 / 8.
+    pub(crate) fn spline_pieces(nodes: &[(f64, Point, Point)], range: [f64; 2], chord: f64) -> f64 {
+        let mut second = 0.0_f64;
+        for w in nodes.windows(2) {
+            let (h, a, b) = (w[1].0 - w[0].0, &w[0], &w[1]);
+            for s in [0.0, 1.0] {
+                let dd: Point = std::array::from_fn(|k| {
+                    ((12. * s - 6.) * (a.1[k] - b.1[k]) + h * ((6. * s - 4.) * a.2[k] + (6. * s - 2.) * b.2[k])) / (h * h)
+                });
+                second = second.max(len(dd));
+            }
+        }
+        ((range[1] - range[0]).abs() * (second / (8. * chord)).sqrt()).ceil().max(1.)
+    }
+    /// T6: point (order 0) or derivative (order 1) of a cubic Hermite spline.
+    fn hermite(nodes: &[(f64, Point, Point)], t: f64, order: u8) -> Point {
+        let i = nodes.partition_point(|n| n.0 <= t).clamp(1, nodes.len() - 1) - 1;
+        let (a, b) = (&nodes[i], &nodes[i + 1]);
+        let h = b.0 - a.0;
+        let s = (t - a.0) / h;
+        let w = if order == 0 {
+            [2. * s * s * s - 3. * s * s + 1., (s * s * s - 2. * s * s + s) * h,
+                -2. * s * s * s + 3. * s * s, (s * s * s - s * s) * h]
+        } else {
+            [(6. * s * s - 6. * s) / h, 3. * s * s - 4. * s + 1., (-6. * s * s + 6. * s) / h, 3. * s * s - 2. * s]
+        };
+        std::array::from_fn(|k| w[0] * a.1[k] + w[1] * a.2[k] + w[2] * b.1[k] + w[3] * b.2[k])
+    }
     fn eval(&self, t: f64) -> Point {
         match self {
+            Self::Hermite { nodes, .. } => Self::hermite(nodes, t, 0),
             Self::Line {
                 origin, direction, ..
             } => add(*origin, mul(*direction, t)),
@@ -180,6 +262,7 @@ impl Curve {
     }
     fn derivative(&self, t: f64) -> Point {
         match self {
+            Self::Hermite { nodes, .. } => Self::hermite(nodes, t, 1),
             Self::Line { direction, .. } => *direction,
             Self::Arc { x, y, radius, .. } => {
                 mul(add(mul(*x, -t.sin()), mul(*y, t.cos())), *radius)
@@ -394,6 +477,6 @@ fn cross(a: Point, b: Point) -> Point {
 
 fn c_range(c: &Curve) -> [f64; 2] {
     match c {
-        Curve::Line { range, .. } | Curve::Arc { range, .. } => *range,
+        Curve::Line { range, .. } | Curve::Arc { range, .. } | Curve::Hermite { range, .. } => *range,
     }
 }

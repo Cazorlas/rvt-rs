@@ -295,7 +295,15 @@ impl Walker<'_, '_> {
                 if obj.fields["m_resolveSymInView"].as_bool() != Some(false) {
                     return Err("view-resolved instance is unsupported".into());
                 }
-                if obj.fields["m_forbiddenTarget"]["m_targets"].as_u64() != Some(0) {
+                // T1 (2026-12-12): struct-2026 saves 60 structural-connection GInstances with m_targets = 10,
+                // among them the 40 SCN_HAS studs that Revit 2026 draws in 3D (get_Geometry: 2 solids; bbox =
+                // the saved GElement tight box). Only that observed mask is accepted; any other mask (53246 on
+                // 12 category -1 instances there) stays unsupported until a Revit readback proves it is drawn.
+                const DRAWN_3D_FORBIDDEN_TARGETS: [u64; 2] = [0, 10];
+                if !obj.fields["m_forbiddenTarget"]["m_targets"]
+                    .as_u64()
+                    .is_some_and(|t| DRAWN_3D_FORBIDDEN_TARGETS.contains(&t))
+                {
                     return Err("instance target restrictions are unsupported".into());
                 }
                 let info = self.target(index, &obj.fields["m_instanceInfo"])?;

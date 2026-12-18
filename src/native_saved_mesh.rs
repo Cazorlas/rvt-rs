@@ -325,7 +325,9 @@ fn refined_plane_edge(
     } else if (start[0] - end[0]).abs() < 1e-7 && (start[1] - end[1]).abs() > 1e-7 {
         1
     } else {
-        bail!("shared curved edge is not an isoparametric interval")
+        // T6: a sloped cut: the plane keeps the saved samples. The clipped curved face adds a point where the edge
+        // crosses a u grid line, so hairline T-junctions are possible on that edge (volume is not affected).
+        return Ok(original);
     };
     ensure!(
         samples
@@ -555,13 +557,8 @@ fn face_indexed(g: &ObjectGraph, index: &PointerIndex<'_>, fi: usize) -> Result<
     let Some(mut li) = index.resolve(fi, &f.fields["m_pFirstLoop"])? else {
         return Ok(None);
     };
-    ensure!(
-        f.fields["m_faceRegions"]
-            .as_array()
-            .context("face regions")?
-            .is_empty(),
-        "face regions need subdivision"
-    );
+    // T119: see native_parametric_mesh.rs, a face region does not change the face's boundary.
+    ensure!(f.fields["m_faceRegions"].as_array().is_some(), "face regions need subdivision");
     let pi = index
         .resolve(fi, &f.fields["m_pSurf"])?
         .context("face surface")?;
@@ -717,6 +714,73 @@ fn face_indexed(g: &ObjectGraph, index: &PointerIndex<'_>, fi: usize) -> Result<
     }))
 }
 
+/// T6: the cells of a UV grid clipped to a saved trim polygon that is not an axis-aligned rectangle (a cylinder or
+/// ruled face cut on a slope: C8X11.5 fillet ends, floor 935216). Returns UV points and counter-clockwise triangles;
+/// their total area must equal the polygon's, else the face stays unsupported.
+pub(crate) fn clip_trim_grid(trim: &[[f64; 2]], us: &[f64], vs: &[f64]) -> Result<(Vec<[f64; 2]>, Vec<[u32; 3]>)> {
+    let clip = |input: Vec<[f64; 2]>, axis: usize, bound: f64, sign: f64| {
+        let mut out = Vec::new();
+        for i in 0..input.len() {
+            let (a, b) = (input[i], input[(i + 1) % input.len()]);
+            let (da, db) = (sign * (a[axis] - bound), sign * (b[axis] - bound));
+            if da >= 0. {
+                out.push(a);
+            }
+            if (da > 0. && db < 0.) || (da < 0. && db > 0.) {
+                let t = da / (da - db);
+                let mut p = [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
+                p[axis] = bound;
+                out.push(p);
+            }
+        }
+        out
+    };
+    ensure!(
+        us.len() >= 2 && vs.len() >= 2 && (us.len() - 1).saturating_mul(vs.len() - 1) <= 100_000,
+        "clipped trim grid too large"
+    );
+    let (mut points, mut triangles, mut sum) = (Vec::new(), Vec::new(), 0.);
+    for u in us.windows(2) {
+        for v in vs.windows(2) {
+            let piece = clip(clip(trim.to_vec(), 0, u[0], 1.), 0, u[1], -1.);
+            let mut piece = clip(clip(piece, 1, v[0], 1.), 1, v[1], -1.);
+            piece.dedup_by(|a, b| close(*a, *b));
+            while piece.len() > 1 && close(piece[0], piece[piece.len() - 1]) {
+                piece.pop();
+            }
+            if piece.len() < 3 || area(&piece).abs() <= 1e-12 {
+                continue;
+            }
+            let mut ts = Vec::<u32>::new();
+            earcut::Earcut::new().earcut(piece.iter().copied(), &[] as &[u32], &mut ts);
+            let mut cell: Vec<[u32; 3]> = ts.chunks_exact(3).map(|t| [t[0], t[1], t[2]]).collect();
+            cell.retain(|t| cross(piece[t[0] as usize], piece[t[1] as usize], piece[t[2] as usize]).abs() > 1e-12);
+            let count = piece.len() as u32;
+            let edges: BTreeSet<(u32, u32)> = (0..count)
+                .map(|a| (a.min((a + 1) % count), a.max((a + 1) % count)))
+                .collect();
+            retain_boundary_points(&piece, &edges, &mut cell)?;
+            let base = points.len() as u32;
+            for t in cell {
+                let a = cross(piece[t[0] as usize], piece[t[1] as usize], piece[t[2] as usize]);
+                if a.abs() <= 1e-12 {
+                    continue;
+                }
+                sum += a.abs() / 2.;
+                let t = if a > 0. { t } else { [t[0], t[2], t[1]] };
+                triangles.push([base + t[0], base + t[1], base + t[2]]);
+            }
+            points.extend(piece);
+        }
+    }
+    let expected = area(trim).abs();
+    ensure!(
+        !triangles.is_empty() && (sum - expected).abs() <= 1e-7 * expected.max(1.),
+        "clipped trim area mismatch: {sum} vs {expected}"
+    );
+    Ok((points, triangles))
+}
+
 /// Tessellate one Face whose saved surface is a bounded cylindrical surface.
 /// The analytic surface and UV trim are retained alongside the mesh.
 pub fn cylinder_face(
@@ -735,12 +799,8 @@ pub fn cylinder_face(
     let index = PointerIndex::new(g);
     let face = g.objects.get(fi).context("face index")?;
     ensure!(face.class_name == "Face", "not Face");
-    ensure!(
-        face.fields["m_faceRegions"]
-            .as_array()
-            .is_some_and(Vec::is_empty),
-        "face regions need subdivision"
-    );
+    // T119: see native_parametric_mesh.rs, a face region does not change the face's boundary.
+    ensure!(face.fields["m_faceRegions"].as_array().is_some(), "face regions need subdivision");
     let surface_index = index
         .resolve(fi, &face.fields["m_pSurf"])?
         .context("face surface")?;
@@ -777,9 +837,14 @@ pub fn cylinder_face(
         x_vec[2] * y_vec[0] - x_vec[0] * y_vec[2],
         x_vec[0] * y_vec[1] - x_vec[1] * y_vec[0],
     ];
+    // T115: a left-handed basis (x cross y = -z; rolled steel fillets) is a valid cylinder.
+    // T6: its orient flag refers to du x dv, not to the radial direction (W12X26 779279: flag true, concave
+    // fillet, outward = -radial; volume 0.2509 against Revit's 0.2508). So the winding follows the flag alone
+    // and the radial normal is negated when the flag and the handedness differ.
+    let right_handed = dot(cross_xy, z_vec) > 1. - 1e-7;
     ensure!(
-        dot(cross_xy, z_vec) > 1. - 1e-7,
-        "left-handed cylinder basis"
+        right_handed || dot(cross_xy, z_vec) < -1. + 1e-7,
+        "degenerate cylinder basis"
     );
     let envelope = surface.fields["m_Envelope"]["m_corners"]
         .as_array()
@@ -827,6 +892,58 @@ pub fn cylinder_face(
         "degenerate cylinder trim"
     );
     let tol = 1e-7;
+    // T6: a trim with an edge off its UV bounding box is meshed from the saved polygon.
+    let rectangular = trim_uv.iter().zip(trim_uv.iter().cycle().skip(1)).all(|(a, b)| {
+        [0, 1].iter().any(|&k| {
+            [trim_min[k], trim_max[k]].iter().any(|&side| (a[k] - side).abs() < tol && (b[k] - side).abs() < tol)
+        })
+    });
+    if !rectangular {
+        ensure!(
+            trim_uv.iter().all(|p| p[0] >= u_range[0] - tol && p[0] <= u_range[1] + tol
+                && p[1] >= v_range[0] - tol && p[1] <= v_range[1] + tol),
+            "cylinder trim outside envelope"
+        );
+        let step = (4. * (profile.chord_error / (2. * radius)).min(1.).sqrt().asin()).min(std::f64::consts::FRAC_PI_2);
+        let u_values = tessellation_axis(trim_min[0], trim_max[0], step, trim_uv.iter().map(|p| p[0]))?;
+        let (uvs, mut triangles) = clip_trim_grid(&trim_uv, &u_values, &[trim_min[1], trim_max[1]])?;
+        let orient = surface.fields["m_orientFlag"].as_bool().context("cylinder orientation")?
+            ^ (face.fields["m_faceFlags_v9"].as_u64().context("face flags")? & 2 != 0);
+        if !orient {
+            for t in &mut triangles {
+                t.swap(1, 2);
+            }
+        }
+        let sign = if orient == right_handed { 1. } else { -1. };
+        let mut vertices = Vec::new();
+        let mut normals = Vec::new();
+        for uv in uvs {
+            let (s, c) = uv[0].sin_cos();
+            let n: [f64; 3] = std::array::from_fn(|k| c * x_vec[k] + s * y_vec[k]);
+            vertices.push(std::array::from_fn(|k| center[k] + radius * n[k] + uv[1] * z_vec[k]));
+            normals.push(n.map(|v| sign * v));
+        }
+        return Ok(FaceMesh {
+            face_index: fi,
+            face_tag: face.fields["m_GInfo"]["m_tag"].as_i64().unwrap_or(-1),
+            render_style_id: crate::native_metadata::identifier(&face.fields["m_renderStyleId"])?,
+            vertices,
+            triangles,
+            normal: normals[0],
+            normals,
+            analytic_surface: Some(AnalyticCylinder {
+                center,
+                radius,
+                x_vec,
+                y_vec,
+                z_vec,
+                orient_flag: orient,
+                u_range,
+                v_range,
+            }),
+            trim_uv,
+        });
+    }
     ensure!(trim_uv.len() >= 4, "nonrectangular cylinder trim");
     let mut covered = [0.; 4];
     let mut perimeter = 0.;
@@ -948,7 +1065,7 @@ pub fn cylinder_face(
                 c * x_vec[1] + s * y_vec[1],
                 c * x_vec[2] + s * y_vec[2],
             ];
-            if !orient {
+            if orient != right_handed {
                 n = [-n[0], -n[1], -n[2]];
             }
             normals.push(n);
