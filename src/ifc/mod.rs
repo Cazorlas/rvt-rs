@@ -885,12 +885,14 @@ impl RvtDocExporter {
         limits: crate::walker::WalkerLimits,
     ) -> Result<ExportResult> {
         let model = self.export_with_mode_and_limits(rf, quality_mode, limits)?;
+        crate::walker::export_timing::mark("ifc/model-built");
         let diagnostics = build_export_diagnostics_with_limits(
             rf,
             &model,
             ExportDiagnosticsMode::Default,
             limits,
         );
+        crate::walker::export_timing::mark("ifc/diagnostics-built");
         Ok(ExportResult { model, diagnostics })
     }
 }
@@ -2826,6 +2828,7 @@ fn append_production_walker_elements(
         crate::walker::PRODUCTION_ELEMENT_MIN_SCORE,
         walker_limits,
     ) {
+        crate::walker::export_timing::mark("ifc/production-walker-done");
         // M3-07: hide low-confidence rows from default IFC emission.
         let filtered = decoded_iter
             .filter(|e| e.meets_confidence(crate::walker::DEFAULT_MIN_ELEMENT_CONFIDENCE));
@@ -2836,6 +2839,7 @@ fn append_production_walker_elements(
             policy,
         );
         materials.extend(append.materials);
+        crate::walker::export_timing::mark("ifc/entities-geometry-done");
         return (
             append.element_layers,
             append.element_type_materials,
@@ -3875,6 +3879,7 @@ fn production_walker_stats(
     let mut sum = 0.0_f32;
     let mut n = 0usize;
     let min_c = crate::walker::DEFAULT_MIN_ELEMENT_CONFIDENCE;
+    crate::walker::export_timing::mark("ifc/stats-walker-done");
     for el in iter {
         *stats.class_counts.entry(el.class.clone()).or_insert(0) += 1;
         sum += el.provenance.confidence;
@@ -3888,6 +3893,7 @@ fn production_walker_stats(
                 .or_insert(0) += 1;
         }
     }
+    crate::walker::export_timing::mark("ifc/stats-counted");
     if n > 0 {
         stats.mean_element_confidence = Some(sum / n as f32);
     }

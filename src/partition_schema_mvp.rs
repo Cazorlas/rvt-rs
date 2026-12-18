@@ -113,6 +113,7 @@ pub fn recover_partition_schema_mvp(
     revit_version: u32,
     limits: WalkerLimits,
 ) -> Result<PartitionSchemaMvp> {
+    crate::walker::export_timing::mark("partition/recovery/start");
     let mut out = PartitionSchemaMvp::default();
 
     // --- Levels + Materials from partition strings / ArcWall elev ---
@@ -154,8 +155,12 @@ pub fn recover_partition_schema_mvp(
     // identity, category and box only; nothing else 2024 decodes on top of
     // records is read. ---
     if crate::partition_element_records_2023::is_32bit_release(revit_version) {
+        crate::walker::export_timing::mark("partition/recover-2023-records/start");
         recover_2023_records(rf, revit_version, &mut out);
+        crate::walker::export_timing::mark("partition/recover-2023-records/end");
+        crate::walker::export_timing::mark("partition/attach-room-outlines/start");
         attach_room_outlines(rf, revit_version, &mut out.rooms);
+        crate::walker::export_timing::mark("partition/attach-room-outlines/end");
         // --- Storeys from the Levels the records name (RE-107), by the
         // same rules as 2024's (RE-59, RE-68) ---
         let level_elevations: std::collections::BTreeMap<u32, f64> =
@@ -173,20 +178,33 @@ pub fn recover_partition_schema_mvp(
             &mut out.rooms,
             &mut out.products,
         ];
+        crate::walker::export_timing::mark("partition/resolve-framing-top-levels/start");
         resolve_framing_top_levels(&level_elevations, &mut record_backed);
+        crate::walker::export_timing::mark("partition/resolve-framing-top-levels/end");
+        crate::walker::export_timing::mark("partition/resolve-base-constraint-levels/start");
         resolve_base_constraint_levels(&level_elevations, &mut record_backed);
+        crate::walker::export_timing::mark("partition/resolve-base-constraint-levels/end");
+        crate::walker::export_timing::mark("partition/resolve-base-at-level/start");
         resolve_base_at_level(&level_elevations, &mut record_backed);
+        crate::walker::export_timing::mark("partition/resolve-base-at-level/end");
+        crate::walker::export_timing::mark("partition/resolve-remaining-levels/start");
         resolve_remaining_levels(&level_elevations, &mut record_backed);
+        crate::walker::export_timing::mark("partition/resolve-remaining-levels/end");
         // --- System families' names (RE-63); a wall's, roof's or
         // ceiling's needs its type's layers, not read on 2023 ---
+        crate::walker::export_timing::mark("partition/attach-system-family-names/start");
         attach_system_family_names(
             rf,
             revit_version,
             &mut [&mut out.walls, &mut out.slabs, &mut out.products],
         );
+        crate::walker::export_timing::mark("partition/attach-system-family-names/end");
         // --- Walls', floors' and roofs' layers, for their material layer
         // sets (RE-114) ---
+        crate::walker::export_timing::mark("partition/attach-wall-layers/start");
         attach_wall_layers(rf, revit_version, &mut out.walls);
+        crate::walker::export_timing::mark("partition/attach-wall-layers/end");
+        crate::walker::export_timing::mark("partition/attach-slab-layers/start");
         attach_slab_layers(
             rf,
             revit_version,
@@ -195,6 +213,7 @@ pub fn recover_partition_schema_mvp(
                 .chain(out.products.iter_mut())
                 .collect(),
         );
+        crate::walker::export_timing::mark("partition/attach-slab-layers/end");
         // --- The materials each family type's geometry uses (RE-113). A
         // system type's data holds its layers where a family type's holds
         // its map, and a layer reads as a one-entry map, so the types of
@@ -220,7 +239,9 @@ pub fn recover_partition_schema_mvp(
             &mut out.windows,
             &mut out.products,
         ] {
+            crate::walker::export_timing::mark("partition/attach-type-materials/start");
             attach_type_materials(&type_materials, elements);
+            crate::walker::export_timing::mark("partition/attach-type-materials/end");
         }
         return Ok(out);
     }
@@ -279,7 +300,9 @@ pub fn recover_partition_schema_mvp(
     // of which a partition *string* can supply.
     out.rooms = rooms_from_partition_category_records(rf, revit_version, &level_ids)?;
     // Their outlines from the faces of their stored solids (RE-101).
+    crate::walker::export_timing::mark("partition/attach-room-outlines/start");
     attach_room_outlines(rf, revit_version, &mut out.rooms);
+    crate::walker::export_timing::mark("partition/attach-room-outlines/end");
     // --- Areas, which carry no record box (#763) ---
     out.areas = crate::partition_area_records::areas_from_partition_chain_records(
         rf,
@@ -307,13 +330,24 @@ pub fn recover_partition_schema_mvp(
         &mut out.rooms,
         &mut out.products,
     ];
+    crate::walker::export_timing::mark("partition/resolve-base-constraint-levels/start");
     resolve_base_constraint_levels(&level_elevations, &mut record_backed);
+    crate::walker::export_timing::mark("partition/resolve-base-constraint-levels/end");
+    crate::walker::export_timing::mark("partition/resolve-base-at-level/start");
     resolve_base_at_level(&level_elevations, &mut record_backed);
+    crate::walker::export_timing::mark("partition/resolve-base-at-level/end");
+    crate::walker::export_timing::mark("partition/resolve-hosted-levels/start");
     resolve_hosted_levels(rf, &level_elevations, &mut record_backed);
+    crate::walker::export_timing::mark("partition/resolve-hosted-levels/end");
+    crate::walker::export_timing::mark("partition/resolve-remaining-levels/start");
     resolve_remaining_levels(&level_elevations, &mut record_backed);
+    crate::walker::export_timing::mark("partition/resolve-remaining-levels/end");
     // --- Stair parts under their stairs (#323) ---
+    crate::walker::export_timing::mark("partition/attach-aggregate-wholes/start");
     attach_aggregate_wholes(rf, &mut out.products);
+    crate::walker::export_timing::mark("partition/attach-aggregate-wholes/end");
     // --- Curtain walls and their panels and mullions (RE-46) ---
+    crate::walker::export_timing::mark("partition/attach-curtain-walls/start");
     attach_curtain_walls(
         rf,
         revit_version,
@@ -321,23 +355,38 @@ pub fn recover_partition_schema_mvp(
         &mut out.products,
         [&mut out.doors, &mut out.windows],
     );
+    crate::walker::export_timing::mark("partition/attach-curtain-walls/end");
     // --- Doors and windows in the nearest listed wall that is not a curtain wall (#439) ---
     bind_opening_hosts(&out.walls, &mut out.doors);
     bind_opening_hosts(&out.walls, &mut out.windows);
     // --- Stair and flight riser and tread dimensions (RE-47) ---
+    crate::walker::export_timing::mark("partition/attach-stair-dimensions/start");
     attach_stair_dimensions(rf, revit_version, &mut out.products);
+    crate::walker::export_timing::mark("partition/attach-stair-dimensions/end");
     // --- Stair runs' treads and risers, and their run type (RE-52) ---
+    crate::walker::export_timing::mark("partition/attach-stair-run-bodies/start");
     attach_stair_run_bodies(rf, revit_version, &mut out.products);
+    crate::walker::export_timing::mark("partition/attach-stair-run-bodies/end");
     // --- Beams along their location lines (RE-49) ---
+    crate::walker::export_timing::mark("partition/attach-beam-axes/start");
     attach_beam_axes(rf, revit_version, &mut out.products);
+    crate::walker::export_timing::mark("partition/attach-beam-axes/end");
     // --- Pipes as cylinders along their ends (RE-131) ---
+    crate::walker::export_timing::mark("partition/attach-pipe-axes/start");
     attach_pipe_axes(rf, revit_version, &mut out.products);
+    crate::walker::export_timing::mark("partition/attach-pipe-axes/end");
     // --- Which element each end of a duct or pipe is joined to (RE-138) ---
+    crate::walker::export_timing::mark("partition/attach-connector-pairs/start");
     attach_connector_pairs(rf, revit_version, &mut out.products);
+    crate::walker::export_timing::mark("partition/attach-connector-pairs/end");
     // --- Roof outlines from their sketch lines (RE-50) ---
+    crate::walker::export_timing::mark("partition/attach-roof-profiles/start");
     attach_roof_profiles(rf, revit_version, &mut out.products);
+    crate::walker::export_timing::mark("partition/attach-roof-profiles/end");
     // --- Shaft openings cut the outlines within their height (RE-99) ---
+    crate::walker::export_timing::mark("partition/attach-shaft-voids/start");
     attach_shaft_voids(rf, revit_version, [&mut out.slabs, &mut out.products]);
+    crate::walker::export_timing::mark("partition/attach-shaft-voids/end");
 
     // --- The Revit class each record names at +0x4a (RE-76, #154) ---
     if let Ok(classes) = rf.schema_classes() {
@@ -350,23 +399,32 @@ pub fn recover_partition_schema_mvp(
             &mut out.rooms,
             &mut out.products,
         ] {
+            crate::walker::export_timing::mark("partition/attach-revit-classes/start");
             attach_revit_classes(&classes, elements);
+            crate::walker::export_timing::mark("partition/attach-revit-classes/end");
         }
     }
 
     // --- A turned family instance's plan axis (RE-87) ---
+    crate::walker::export_timing::mark("partition/attach-instance-axes/start");
     attach_instance_axes(
         rf,
         revit_version,
         [&mut out.doors, &mut out.windows, &mut out.products],
     );
+    crate::walker::export_timing::mark("partition/attach-instance-axes/end");
     // --- Curtain mullions and panels turned or tilted off the model's axes,
     // with their three axes (RE-106) ---
+    crate::walker::export_timing::mark("partition/attach-curtain-axes/start");
     attach_curtain_axes(rf, revit_version, &mut out.products);
+    crate::walker::export_timing::mark("partition/attach-curtain-axes/end");
     // --- Each door's and window's facing, for its type's flip (B72) ---
+    crate::walker::export_timing::mark("partition/attach-opening-facings/start");
     attach_opening_facings(rf, revit_version, [&mut out.doors, &mut out.windows]);
+    crate::walker::export_timing::mark("partition/attach-opening-facings/end");
     // --- Each family instance's original symbol, whose GlobalId Revit's
     // export gives its type (RE-167, B60) ---
+    crate::walker::export_timing::mark("partition/attach-original-symbols/start");
     attach_original_symbols(
         rf,
         revit_version,
@@ -377,6 +435,7 @@ pub fn recover_partition_schema_mvp(
             &mut out.products,
         ],
     );
+    crate::walker::export_timing::mark("partition/attach-original-symbols/end");
 
     // --- Family and type names (RE-38) ---
     for elements in [
@@ -387,9 +446,12 @@ pub fn recover_partition_schema_mvp(
         &mut out.slabs,
         &mut out.products,
     ] {
+        crate::walker::export_timing::mark("partition/attach-family-and-type-names/start");
         attach_family_and_type_names(rf, elements);
+        crate::walker::export_timing::mark("partition/attach-family-and-type-names/end");
     }
     // --- The phase each element was created in (spike 257) ---
+    crate::walker::export_timing::mark("partition/attach-phases-created/start");
     attach_phases_created(
         rf,
         [
@@ -401,15 +463,25 @@ pub fn recover_partition_schema_mvp(
             &mut out.products,
         ],
     );
+    crate::walker::export_timing::mark("partition/attach-phases-created/end");
     // --- Pipes' types, which have no name entry (RE-130) ---
+    crate::walker::export_timing::mark("partition/attach-pipe-type-names/start");
     attach_pipe_type_names(rf, &mut out.products);
+    crate::walker::export_timing::mark("partition/attach-pipe-type-names/end");
     // --- Ducts' and pipes' sizes, and ducts' types (RE-134) ---
+    crate::walker::export_timing::mark("partition/attach-curve-fields/start");
     attach_curve_fields(rf, revit_version, &mut out.products);
+    crate::walker::export_timing::mark("partition/attach-curve-fields/end");
     // --- Which connector each end of a duct is (#847) ---
+    crate::walker::export_timing::mark("partition/attach-duct-end-keys/start");
     attach_duct_end_keys(rf, revit_version, &mut out.products);
+    crate::walker::export_timing::mark("partition/attach-duct-end-keys/end");
     // --- Pipe fittings' nominal sizes, from their connectors (RE-165) ---
+    crate::walker::export_timing::mark("partition/attach-fitting-nominal-diameters/start");
     attach_fitting_nominal_diameters(rf, revit_version, &mut out.products);
+    crate::walker::export_timing::mark("partition/attach-fitting-nominal-diameters/end");
     // --- The shared parameter Serial Number (RE-156) ---
+    crate::walker::export_timing::mark("partition/attach-serial-numbers/start");
     attach_serial_numbers(
         rf,
         revit_version,
@@ -422,7 +494,9 @@ pub fn recover_partition_schema_mvp(
             &mut out.products,
         ],
     );
+    crate::walker::export_timing::mark("partition/attach-serial-numbers/end");
     // --- The MEP systems each element is a member of (RE-162) ---
+    crate::walker::export_timing::mark("partition/attach-mep-systems/start");
     attach_mep_systems(
         rf,
         revit_version,
@@ -435,6 +509,7 @@ pub fn recover_partition_schema_mvp(
             &mut out.products,
         ],
     );
+    crate::walker::export_timing::mark("partition/attach-mep-systems/end");
     // --- System-family type names (#322) ---
     let mut unnamed: Vec<&mut DecodedElement> = [&mut out.walls, &mut out.slabs, &mut out.products]
         .into_iter()
@@ -446,8 +521,11 @@ pub fn recover_partition_schema_mvp(
                 .any(|(name, _)| name == TYPE_NAME_FIELD)
         })
         .collect();
+    crate::walker::export_timing::mark("partition/attach-system-type-names/start");
     attach_system_type_names(rf, revit_version, &mut unnamed);
+    crate::walker::export_timing::mark("partition/attach-system-type-names/end");
     // --- Each element's type Function (RE-158) ---
+    crate::walker::export_timing::mark("partition/attach-type-functions/start");
     attach_type_functions(
         rf,
         revit_version,
@@ -460,6 +538,7 @@ pub fn recover_partition_schema_mvp(
             &mut out.products,
         ],
     );
+    crate::walker::export_timing::mark("partition/attach-type-functions/end");
     // --- Curtain panels that are walls (RE-64) ---
     let mut unnamed_panels: Vec<&mut DecodedElement> = out
         .products
@@ -472,18 +551,31 @@ pub fn recover_partition_schema_mvp(
                     .any(|(name, _)| name == TYPE_NAME_FIELD)
         })
         .collect();
+    crate::walker::export_timing::mark("partition/attach-panel-wall-types/start");
     attach_panel_wall_types(rf, revit_version, &mut unnamed_panels);
+    crate::walker::export_timing::mark("partition/attach-panel-wall-types/end");
     // --- Model text (RE-67) ---
+    crate::walker::export_timing::mark("partition/attach-model-text-types/start");
     attach_model_text_types(rf, revit_version, &mut out.products);
+    crate::walker::export_timing::mark("partition/attach-model-text-types/end");
     // --- Wall sweeps (RE-69) ---
+    crate::walker::export_timing::mark("partition/attach-wall-sweep-types/start");
     attach_wall_sweep_types(rf, revit_version, &mut out.products);
+    crate::walker::export_timing::mark("partition/attach-wall-sweep-types/end");
     // --- Walls' layers and exterior side (RE-53) ---
+    crate::walker::export_timing::mark("partition/attach-wall-layers/start");
     attach_wall_layers(rf, revit_version, &mut out.walls);
+    crate::walker::export_timing::mark("partition/attach-wall-layers/end");
     // --- The openings a wall's edited elevation profile cuts (B55) ---
+    crate::walker::export_timing::mark("partition/attach-wall-profile-openings/start");
     attach_wall_profile_openings(rf, revit_version, &mut out.walls);
+    crate::walker::export_timing::mark("partition/attach-wall-profile-openings/end");
     // --- A shed roof's slope (RE-56) ---
+    crate::walker::export_timing::mark("partition/attach-roof-slopes/start");
     attach_roof_slopes(rf, revit_version, &mut out.products);
+    crate::walker::export_timing::mark("partition/attach-roof-slopes/end");
     // --- Floors', roofs' and ceilings' layers (RE-57) ---
+    crate::walker::export_timing::mark("partition/attach-slab-layers/start");
     attach_slab_layers(
         rf,
         revit_version,
@@ -492,15 +584,21 @@ pub fn recover_partition_schema_mvp(
             .chain(out.products.iter_mut())
             .collect(),
     );
+    crate::walker::export_timing::mark("partition/attach-slab-layers/end");
     // --- System families' names (RE-63) ---
+    crate::walker::export_timing::mark("partition/attach-system-family-names/start");
     attach_system_family_names(
         rf,
         revit_version,
         &mut [&mut out.walls, &mut out.slabs, &mut out.products],
     );
+    crate::walker::export_timing::mark("partition/attach-system-family-names/end");
     // --- Stairs and their parts named as Revit names them (RE-65) ---
+    crate::walker::export_timing::mark("partition/attach-stair-names/start");
     attach_stair_names(rf, revit_version, &mut out.products);
+    crate::walker::export_timing::mark("partition/attach-stair-names/end");
     // --- IFC export overrides, the element's own or its type's (RE-45) ---
+    crate::walker::export_timing::mark("partition/attach-ifc-export-overrides/start");
     attach_ifc_export_overrides(
         rf,
         revit_version,
@@ -513,6 +611,7 @@ pub fn recover_partition_schema_mvp(
             &mut out.products,
         ],
     );
+    crate::walker::export_timing::mark("partition/attach-ifc-export-overrides/end");
     // --- Empty curtain panels are left out, as Revit leaves them out (#309) ---
     out.products
         .retain(|product| !is_empty_curtain_panel(product));
@@ -530,12 +629,18 @@ pub fn recover_partition_schema_mvp(
 
     // --- Column bottoms from the geometry node (RE-173) ---
     if revit_version == 2024 {
+        crate::walker::export_timing::mark("partition/apply-column-node-bottoms/start");
         apply_column_node_bottoms(rf, [&mut out.columns, &mut out.products]);
+        crate::walker::export_timing::mark("partition/apply-column-node-bottoms/end");
+        crate::walker::export_timing::mark("partition/apply-column-cut-bodies/start");
         apply_column_cut_bodies(rf, [&mut out.columns, &mut out.products]);
+        crate::walker::export_timing::mark("partition/apply-column-cut-bodies/end");
     }
 
     // --- Type text parameters (RE-77, #35) ---
+    crate::walker::export_timing::mark("partition/type_text_parameters/start");
     let type_parameters = crate::partition_type_parameters::type_text_parameters(rf, revit_version);
+    crate::walker::export_timing::mark("partition/type_text_parameters/end");
     if !type_parameters.is_empty() {
         for elements in [
             &mut out.walls,
@@ -545,7 +650,9 @@ pub fn recover_partition_schema_mvp(
             &mut out.slabs,
             &mut out.products,
         ] {
+            crate::walker::export_timing::mark("partition/attach-type-text-parameters/start");
             attach_type_text_parameters(&type_parameters, elements);
+            crate::walker::export_timing::mark("partition/attach-type-text-parameters/end");
         }
     }
 
@@ -565,6 +672,7 @@ pub fn recover_partition_schema_mvp(
         ];
         for elements in lists.iter_mut() {
             for element in elements.iter_mut() {
+                crate::walker::export_timing::mark("partition/attach-level-parameters/start");
                 attach_level_parameters(
                     rf,
                     element,
@@ -572,12 +680,15 @@ pub fn recover_partition_schema_mvp(
                     &level_names,
                     &level_elevations,
                 );
+                crate::walker::export_timing::mark("partition/attach-level-parameters/end");
             }
         }
     }
 
     // --- The materials each family type's geometry uses (RE-82, #355) ---
+    crate::walker::export_timing::mark("partition/type_material_names/start");
     let type_materials = crate::partition_type_materials::type_material_names(rf, revit_version);
+    crate::walker::export_timing::mark("partition/type_material_names/end");
     if !type_materials.is_empty() {
         for elements in [
             &mut out.walls,
@@ -587,33 +698,52 @@ pub fn recover_partition_schema_mvp(
             &mut out.slabs,
             &mut out.products,
         ] {
+            crate::walker::export_timing::mark("partition/attach-type-materials/start");
             attach_type_materials(&type_materials, elements);
+            crate::walker::export_timing::mark("partition/attach-type-materials/end");
         }
     }
 
     // --- Family instances whose type draws with no material (RE-149, #355) ---
+    crate::walker::export_timing::mark("partition/unset_material_types/start");
     let unset_types = crate::partition_type_materials::unset_material_types(rf, revit_version);
+    crate::walker::export_timing::mark("partition/unset_material_types/end");
     if !unset_types.is_empty() {
         for elements in [&mut out.columns, &mut out.products] {
+            crate::walker::export_timing::mark("partition/attach-unnamed-materials/start");
             attach_unnamed_materials(&unset_types, elements);
+            crate::walker::export_timing::mark("partition/attach-unnamed-materials/end");
         }
+        crate::walker::export_timing::mark("partition/attach-joined-wall-materials/start");
         attach_joined_wall_materials(&mut out.columns, &out.walls);
+        crate::walker::export_timing::mark("partition/attach-joined-wall-materials/end");
     }
 
     // --- Curtain mullions' and panels' materials, from their types (RE-166, B66) ---
+    crate::walker::export_timing::mark("partition/attach-curtain-materials/start");
     attach_curtain_materials(rf, revit_version, &mut out.products);
+    crate::walker::export_timing::mark("partition/attach-curtain-materials/end");
 
     // --- Each window's opening from its type and transform (RE-93, #227) ---
+    crate::walker::export_timing::mark("partition/attach-window-openings/start");
     attach_window_openings(rf, revit_version, &mut out.windows);
+    crate::walker::export_timing::mark("partition/attach-window-openings/end");
     // --- Each door's rough opening from its type (RE-94, #227), after RE-84
     // marks the doors that are openings alone ---
+    crate::walker::export_timing::mark("partition/attach-door-openings/start");
     attach_door_openings(rf, revit_version, &mut out.doors);
+    crate::walker::export_timing::mark("partition/attach-door-openings/end");
     // --- Each door's Width and Height from its type (RE-187, #759) ---
+    crate::walker::export_timing::mark("partition/attach-door-sizes/start");
     attach_door_sizes(rf, revit_version, &mut out.doors);
+    crate::walker::export_timing::mark("partition/attach-door-sizes/end");
     // --- Steel beams' and columns' I sections from their type (RE-103, RE-104) ---
+    crate::walker::export_timing::mark("partition/attach-beam-sections/start");
     attach_beam_sections(rf, revit_version, &mut out.products);
+    crate::walker::export_timing::mark("partition/attach-beam-sections/end");
     // --- A wall's and a curtain panel wall's type Function, from its native
     // type record (RE-185), after RE-72 has relabelled the panels ---
+    crate::walker::export_timing::mark("partition/attach-wall-type-functions/start");
     attach_wall_type_functions(
         rf,
         revit_version,
@@ -623,7 +753,9 @@ pub fn recover_partition_schema_mvp(
                 .filter(|product| product.class == CURTAIN_PANEL_WALL_CLASS),
         ),
     );
+    crate::walker::export_timing::mark("partition/attach-wall-type-functions/end");
     // --- IsExternal: the parameters named for it, and Revit's calculation (RE-193) ---
+    crate::walker::export_timing::mark("partition/attach-is-external/start");
     attach_is_external(
         rf,
         revit_version,
@@ -638,7 +770,9 @@ pub fn recover_partition_schema_mvp(
             &mut out.products,
         ],
     );
+    crate::walker::export_timing::mark("partition/attach-is-external/end");
     // --- The parameters named for a standard set's other properties (RE-194) ---
+    crate::walker::export_timing::mark("partition/attach-named-parameters/start");
     attach_named_parameters(
         rf,
         revit_version,
@@ -653,6 +787,7 @@ pub fn recover_partition_schema_mvp(
             &mut out.products,
         ],
     );
+    crate::walker::export_timing::mark("partition/attach-named-parameters/end");
     Ok(out)
 }
 
@@ -5157,7 +5292,12 @@ fn attach_duct_system_families(rf: &mut RevitFile, products: &mut [DecodedElemen
     if types.is_empty() {
         return;
     }
-    let Ok(shapes) = crate::native_duct_shapes::duct_type_shapes(rf, &types) else {
+    let Ok(shapes) = ({
+        crate::walker::export_timing::mark("partition/duct-type-shapes/start");
+        let result = crate::native_duct_shapes::duct_type_shapes(rf, &types);
+        crate::walker::export_timing::mark("partition/duct-type-shapes/end");
+        result
+    }) else {
         return;
     };
     let locale = rf.basic_file_info().ok().and_then(|info| info.locale);
@@ -6142,12 +6282,14 @@ fn column_and_wall_records(
     if declared.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
+    crate::walker::export_timing::mark("partition/columns-walls/scan-start");
     let records = per::scan_category_records_multi(
         rf,
         revit_version,
         &[per::OST_COLUMNS, per::OST_WALLS],
         &declared,
     )?;
+    crate::walker::export_timing::mark("partition/columns-walls/scan-end");
     let records = without_non_primary_options(rf, records);
     Ok(records
         .into_iter()
@@ -6204,12 +6346,14 @@ fn category_records(
     if declared.is_empty() {
         return Ok(None);
     }
+    crate::walker::export_timing::mark("partition/category/scan-start");
     let records = crate::partition_element_records::scan_category_records(
         rf,
         revit_version,
         builtin_category,
         &declared,
     )?;
+    crate::walker::export_timing::mark("partition/category/scan-end");
     Ok(Some(without_non_primary_options(rf, records)))
 }
 
@@ -6247,12 +6391,14 @@ pub fn instances_from_partition_category_records(
     if declared.is_empty() {
         return Ok(Vec::new());
     }
+    crate::walker::export_timing::mark("partition/instances/scan-start");
     let records = crate::partition_element_records::scan_category_records(
         rf,
         revit_version,
         builtin_category,
         &declared,
     )?;
+    crate::walker::export_timing::mark("partition/instances/scan-end");
     let records = without_non_primary_options(rf, records);
     Ok(instances_from_records(records, class, level_ids))
 }
@@ -6439,12 +6585,14 @@ pub fn openings_from_partition_category_records(
     if declared.is_empty() {
         return Ok(Vec::new());
     }
+    crate::walker::export_timing::mark("partition/openings/scan-start");
     let records = crate::partition_element_records::scan_category_records(
         rf,
         revit_version,
         builtin_category,
         &declared,
     )?;
+    crate::walker::export_timing::mark("partition/openings/scan-end");
     let records = without_non_primary_options(rf, records);
     Ok(opening_instances_from_records(
         records,
@@ -6981,7 +7129,9 @@ pub fn slabs_from_partition_category_records(
         per::OST_BUILDING_PAD,
         per::OST_SKETCH_LINES,
     ];
+    crate::walker::export_timing::mark("partition/slabs-sketches/scan-start");
     let scanned = per::scan_category_records_multi(rf, revit_version, &categories, &declared)?;
+    crate::walker::export_timing::mark("partition/slabs-sketches/scan-end");
     let scanned = without_non_primary_options(rf, scanned);
     let sketch_lines: Vec<per::PartitionElementRecord> = scanned
         .iter()

@@ -193,14 +193,19 @@ pub(crate) fn read_preamble(file: &mut RevitFile) -> Result<Preamble> {
         global_streams.insert(name.to_string(), envelope);
         Ok(bytes)
     };
+    crate::walker::export_timing::mark("native/preamble/start");
     let registry = schema_registry::parse(&read("Formats/Latest")?)?;
+    crate::walker::export_timing::mark("native/preamble/schema");
     let episodes = native_index::creation_episodes(&read("Global/History")?, &registry)?;
     let index = native_index::parse(&read("Global/ElemTable")?, &registry, &episodes)?;
+    crate::walker::export_timing::mark("native/preamble/history-index");
     let increments =
         native_index::storage_increments(&read("Global/DocumentIncrementTable")?, &registry)?;
+    crate::walker::export_timing::mark("native/preamble/increments");
     let es_catalog = read("Global/Latest")
         .and_then(|bytes| crate::native_es_catalog::decode(&bytes, &registry))
         .map_err(|error| format!("{error:#}"));
+    crate::walker::export_timing::mark("native/preamble/es-catalog");
     Ok(Preamble {
         global_streams,
         registry,

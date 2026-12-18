@@ -26,6 +26,37 @@
 use crate::control::{PROGRESS_BYTE_INTERVAL, Stage, WalkerControl};
 use crate::{Error, Result, RevitFile, compression, formats, streams};
 
+/// T67: checkpoints enabled only while the wrapper supplies a browser clock.
+/// Keeping the clock callback here avoids a browser dependency in the core.
+pub mod export_timing {
+    use std::cell::{Cell, RefCell};
+    pub type Sample = (f64, usize);
+    pub type Timing = (String, f64, usize);
+    thread_local! {
+        static CLOCK: Cell<Option<fn() -> Sample>> = const { Cell::new(None) };
+        static TIMINGS: RefCell<Vec<Timing>> = const { RefCell::new(Vec::new()) };
+    }
+    pub fn begin(clock: fn() -> Sample) {
+        TIMINGS.with(|rows| rows.borrow_mut().clear());
+        CLOCK.with(|slot| slot.set(Some(clock)));
+        mark("start");
+    }
+    pub fn mark(label: &str) {
+        if let Some(clock) = CLOCK.with(Cell::get) {
+            let (at, mib) = clock();
+            TIMINGS.with(|rows| rows.borrow_mut().push((label.to_owned(), at, mib)));
+        }
+    }
+    pub fn now() -> f64 {
+        CLOCK.with(Cell::get).map_or(0.0, |clock| clock().0)
+    }
+    pub fn take() -> Vec<Timing> {
+        CLOCK.with(|slot| slot.set(None));
+        TIMINGS.with(|rows| std::mem::take(&mut *rows.borrow_mut()))
+    }
+}
+
+
 /// One field's value as read by the walker.
 ///
 /// Matches the [`formats::FieldType`] classifier's output space. The
@@ -1471,16 +1502,22 @@ pub fn iter_elements_with_control(
     // class counts; the second reuses the first.
     if let Some(elements) = rf.cached_walk(min_score, limits) {
         control.report(Stage::PartitionScan, 1, Some(1));
-        return Ok(Vec::clone(&elements).into_iter());
+        let cloned = Vec::clone(&elements);
+        export_timing::mark("walker/cache-hit-clone");
+        return Ok(cloned.into_iter());
     }
     control.report(Stage::SchemaParse, 0, None);
     let formats_raw = rf.read_stream(streams::FORMATS_LATEST)?;
+    export_timing::mark("walker/formats-read");
     let formats_d = compression::inflate_stream_at(streams::FORMATS_LATEST, &formats_raw, 0)?;
+    export_timing::mark("walker/formats-inflate");
     let schema = formats::parse_schema(&formats_d)?;
+    export_timing::mark("walker/schema-parse");
     control.report(Stage::SchemaParse, 1, Some(1));
 
     let raw = rf.read_stream(streams::GLOBAL_LATEST)?;
     let (_, d) = compression::inflate_stream_auto(streams::GLOBAL_LATEST, &raw)?;
+    export_timing::mark("walker/global-read-inflate");
 
     let class_by_name: std::collections::HashMap<&str, &formats::ClassEntry> = schema
         .classes
@@ -1490,6 +1527,7 @@ pub fn iter_elements_with_control(
 
     let candidates =
         scan_candidates_with_control(&schema, &d, min_score, limits, control)?.candidates;
+    export_timing::mark("walker/candidates");
     let candidate_total = candidates.len() as u64;
     let mut out = Vec::with_capacity(candidates.len());
     let mut seen_ids = std::collections::HashSet::<u32>::new();
@@ -1540,6 +1578,7 @@ pub fn iter_elements_with_control(
 
     control.check()?;
     control.report(Stage::ElementDecode, candidate_total, Some(candidate_total));
+    export_timing::mark("walker/candidate-decode");
     control.report(Stage::PartitionScan, 0, None);
 
     // Partition ArcWall merge (version-gated). Fail closed: only
@@ -1565,6 +1604,7 @@ pub fn iter_elements_with_control(
         // Partition schema MVP: Level / Material / Room / Floor plan
         // loops / 2024 ArcWallRectOpening index. Fail closed — no
         // invented Door/Window typed success.
+        export_timing::mark("walker/arc-wall-merge");
         if let Ok(mvp) =
             crate::partition_schema_mvp::recover_partition_schema_mvp(rf, bfi.version, limits)
         {
@@ -1581,7 +1621,9 @@ pub fn iter_elements_with_control(
 
     control.check()?;
     control.report(Stage::PartitionScan, 1, Some(1));
+    export_timing::mark("walker/partition-recovery");
     rf.store_walk(min_score, limits, std::sync::Arc::new(out.clone()));
+    export_timing::mark("walker/cache-store-clone");
     Ok(out.into_iter())
 }
 
