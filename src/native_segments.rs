@@ -24,6 +24,8 @@ pub struct Statistics {
     pub groups: usize,
     pub content_sections: usize,
     pub inflated_bytes: u64,
+    pub skipped_compressed_bytes: u64,
+    pub skipped_declared_body_bytes: u64,
     pub trailing_padding_bytes: usize,
     pub opaque_terminal_bytes: usize,
     pub opaque_terminal_sha256: String,
@@ -98,6 +100,22 @@ pub fn walk_inflated(
     inflated: Option<&InflatedStream>,
     registry: &Registry,
     max_group_bytes: usize,
+    callback: impl FnMut(&GroupSource, &[u8]) -> Result<()>,
+) -> Result<Statistics> {
+    walk_inflated_filtered(prepared, inflated, registry, max_group_bytes, |_, _| true, callback)
+}
+/// COPIED FROM rvt-rs e56245f src/native_segments.rs: physical walker.
+/// The predicate runs once per group, before any payload inflate or CRC.
+/// Excluded groups still validate framing, continuation and checkbacks, but
+/// do not validate gzip payloads or consume the reassembled-byte budget.
+/// Statistics count all physical groups/segments; inflated_bytes counts only
+/// selected payloads. Only selected complete groups reach the callback.
+pub fn walk_inflated_filtered(
+    prepared: &[u8],
+    inflated: Option<&InflatedStream>,
+    registry: &Registry,
+    max_group_bytes: usize,
+    mut include: impl FnMut(u64, Option<&[u8; 16]>) -> bool,
     mut callback: impl FnMut(&GroupSource, &[u8]) -> Result<()>,
 ) -> Result<Statistics> {
     ensure!(max_group_bytes > 0, "zero partition group budget");
@@ -123,7 +141,7 @@ pub fn walk_inflated(
     let mut content_key = None;
     let mut content_element_count = None;
     let mut last_size = None;
-    let mut active: Option<(GroupSource, Cow<[u8]>)> = None;
+    let mut active: Option<(GroupSource, Cow<[u8]>, bool)> = None;
     loop {
         let offset = r.pos;
         let next = r.u16()?;
@@ -185,7 +203,15 @@ pub fn walk_inflated(
             let channel = r.u64()?;
             let compressed_at = r.pos;
             let compressed = r.take(size as usize - 8)?;
-            let bytes = match inflated
+            let selected = active.as_ref().map_or_else(
+                || include(channel, content_key.as_ref()),
+                |(_, _, selected)| *selected,
+            );
+            let bytes = if !selected {
+                stats.skipped_compressed_bytes += compressed.len() as u64;
+                stats.skipped_declared_body_bytes += u64::from(raw);
+                Cow::Borrowed(&[][..])
+            } else { match inflated
                 .and_then(|stream| whole_member(stream, compressed_at, compressed, max_group_bytes))
             {
                 Some(member) => Cow::Borrowed(member),
@@ -205,7 +231,7 @@ pub fn walk_inflated(
                     );
                     Cow::Owned(bytes)
                 }
-            };
+            }};
             stats.segments += 1;
             stats.inflated_bytes += bytes.len() as u64;
             last_size = Some(size);
@@ -215,7 +241,7 @@ pub fn walk_inflated(
                 from_previous == active.is_some(),
                 "segment continuation state mismatch at {offset}"
             );
-            if let Some((source, data)) = &mut active {
+            if let Some((source, data, _)) = &mut active {
                 ensure!(
                     source.channel == channel && source.content_key == content_key,
                     "continuation channel/content mismatch"
@@ -226,7 +252,9 @@ pub fn walk_inflated(
                         .is_some_and(|n| n <= max_group_bytes),
                     "reassembled group budget exceeded"
                 );
-                data.to_mut().extend_from_slice(&bytes);
+                if selected {
+                    data.to_mut().extend_from_slice(&bytes);
+                }
                 source.segment_count += 1;
                 source.declared_objects += u64::from(count);
                 source.declared_body_bytes += u64::from(raw);
@@ -242,11 +270,14 @@ pub fn walk_inflated(
                         declared_body_bytes: u64::from(raw),
                     },
                     bytes,
+                    selected,
                 ));
             }
             if !to_next {
-                let (source, bytes) = active.take().unwrap();
-                callback(&source, &bytes)?;
+                let (source, bytes, selected) = active.take().unwrap();
+                if selected {
+                    callback(&source, &bytes)?;
+                }
                 stats.groups += 1;
             }
         } else if next == checkback_tag {
@@ -273,6 +304,113 @@ pub fn walk_inflated(
             String::from_utf16(&text)?;
         } else {
             anyhow::bail!("unsupported partition marker {next} at {offset}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod channel_filter_tests {
+    use super::*;
+    use crate::schema_registry::{Class, Reference};
+    use std::io::Write;
+
+    fn registry() -> Registry {
+        Registry {
+            source_sha256: String::new(), consumed_bytes: 0,
+            reference_count: 0, terminator_offset: 0,
+            classes: ["ContentMarker", "ContentKey", "SegmentMarker", "SegmentCheckback"]
+                .iter().enumerate().map(|(i, name)| Class {
+                    tag: 12 + i as u16, name: (*name).into(), offset: 0,
+                    parent_reference: Reference { offset: 0, tag: 0, introduces_definition: false },
+                    version_like_word: 0, fields: Vec::new(), opaque_16byte_entry_count: 0,
+                    opaque_entries_offset: 0, opaque_entries_sha256: String::new(), end: 0,
+                }).collect(),
+        }
+    }
+    fn segment(out: &mut Vec<u8>, channel: u64, flags: u32, payload: &[u8], checkback_delta: u32) {
+        let size = 8 + payload.len() as u32;
+        out.extend(14u16.to_le_bytes());
+        for word in [flags, 1, size, 0] { out.extend(word.to_le_bytes()); }
+        out.extend(channel.to_le_bytes());
+        out.extend(payload);
+        out.extend(15u16.to_le_bytes());
+        out.extend((size + checkback_delta).to_le_bytes());
+    }
+    fn terminal(out: &mut Vec<u8>) {
+        out.extend(12u16.to_le_bytes());
+        out.extend(0u32.to_le_bytes());
+        out.extend(u32::MAX.to_le_bytes());
+    }
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        let mut writer = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        writer.write_all(bytes).unwrap();
+        writer.finish().unwrap()
+    }
+    #[test]
+    fn selected_continuations_equal_unfiltered_and_excluded_payload_is_not_inflated() {
+        let registry = registry();
+        let mut bytes = vec![0; 8];
+        segment(&mut bytes, 7, 6, &gzip(b"first"), 0);
+        segment(&mut bytes, 7, 5, &gzip(b"second"), 0);
+        segment(&mut bytes, 8, 4, &gzip(b"unwanted"), 0);
+        terminal(&mut bytes);
+        let mut expected = Vec::new();
+        walk(&bytes, &registry, 64, |source, data| {
+            if source.channel == 7 { expected.push((source.segment_count, data.to_vec())); }
+            Ok(())
+        }).unwrap();
+        let mut actual = Vec::new();
+        let stats = walk_inflated_filtered(&bytes, None, &registry, 64,
+            |channel, key| channel == 7 && key.is_none(),
+            |source, data| { actual.push((source.segment_count, data.to_vec())); Ok(()) }
+        ).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(actual, vec![(2, b"firstsecond".to_vec())]);
+        assert_eq!((stats.segments, stats.groups, stats.inflated_bytes), (3, 2, 11));
+        let mut corrupt = vec![0; 8];
+        segment(&mut corrupt, 8, 6, &[0xff; 10], 0);
+        segment(&mut corrupt, 8, 5, &[0xff; 10], 0);
+        terminal(&mut corrupt);
+        assert!(walk(&corrupt, &registry, 64, |_, _| Ok(())).is_err());
+        let stats = walk_inflated_filtered(&corrupt, None, &registry, 64,
+            |_, _| false, |_, _| panic!("excluded callback")
+        ).unwrap();
+        assert_eq!((stats.segments, stats.groups, stats.inflated_bytes), (2, 1, 0));
+    }
+    #[test]
+    fn excluded_groups_still_check_continuation_channel_and_checkback() {
+        for (flags, channel, delta) in [(4, 8, 0), (5, 9, 0), (5, 8, 1)] {
+            let mut bytes = vec![0; 8];
+            segment(&mut bytes, 8, 6, &[0xff; 10], 0);
+            segment(&mut bytes, channel, flags, &[0xff; 10], delta);
+            terminal(&mut bytes);
+            assert!(walk_inflated_filtered(&bytes, None, &registry(), 64,
+                |_, _| false, |_, _| panic!("excluded callback")
+            ).is_err());
+        }
+    }
+    #[test]
+    fn content_filter_skips_keyed_group_and_selected_crc_and_budget_remain_checked() {
+        let mut bytes = vec![0; 8];
+        bytes.extend(12u16.to_le_bytes()); bytes.extend(u32::MAX.to_le_bytes());
+        bytes.extend(13u16.to_le_bytes()); bytes.extend(1u32.to_le_bytes());
+        bytes.extend([42; 16]);
+        segment(&mut bytes, 7, 4, &[0xff; 10], 0);
+        terminal(&mut bytes);
+        let mut calls = 0;
+        walk_inflated_filtered(&bytes, None, &registry(), 64,
+            |channel, key| { calls += 1; assert_eq!(channel, 7); assert_eq!(key, Some(&[42; 16])); false },
+            |_, _| panic!("excluded callback")
+        ).unwrap();
+        assert_eq!(calls, 1);
+        let mut bad_crc = gzip(b"selected");
+        let n = bad_crc.len(); bad_crc[n - 8] ^= 1;
+        for (payload, budget) in [(bad_crc, 64), (gzip(b"selected"), 4)] {
+            let mut bytes = vec![0; 8];
+            segment(&mut bytes, 7, 4, &payload, 0); terminal(&mut bytes);
+            assert!(walk_inflated_filtered(&bytes, None, &registry(), budget,
+                |_, _| true, |_, _| Ok(())
+            ).is_err());
         }
     }
 }

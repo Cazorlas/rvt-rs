@@ -449,12 +449,13 @@ fn extract_records(
         let partition: u32 = name[11..].parse()?;
         let stored = file.read_stream_with_limit(name, options.max_stream_bytes)?;
         let prepared = compression::prepare_stream_for_inflate(name, &stored);
-        let inflated = file.inflated_partition(name).ok();
-        native_segments::walk_inflated(
+        // COPIED FROM rvt-rs e56245f src/native_document.rs: holder pass, filtered before inflate.
+        native_segments::walk_inflated_filtered(
             &prepared,
-            inflated.as_deref(),
+            None,
             registry,
             options.max_group_bytes,
+            |channel, content_key| content_key.is_none() && options.channels.contains(&channel),
             |source, bytes| {
                 if source.content_key.is_some() || !options.channels.contains(&source.channel) {
                     return Ok(());
@@ -477,12 +478,21 @@ fn extract_records(
         let partition: u32 = name[11..].parse()?;
         let stored = file.read_stream_with_limit(&name, options.max_stream_bytes)?;
         let prepared = compression::prepare_stream_for_inflate(&name, &stored);
-        let inflated = file.inflated_partition(&name).ok();
-        let stats = native_segments::walk_inflated(
+        // COPIED FROM rvt-rs e56245f src/native_document.rs: emit pass, filtered before inflate.
+        let skipped_content = std::cell::Cell::new(0usize);
+        let stats = native_segments::walk_inflated_filtered(
             &prepared,
-            inflated.as_deref(),
+            None,
             registry,
             options.max_group_bytes,
+            |channel, content_key| {
+                if content_key.is_some() {
+                    skipped_content.set(skipped_content.get() + 1);
+                    false
+                } else {
+                    options.channels.contains(&channel)
+                }
+            },
             |source, bytes| {
                 if source.content_key.is_some() {
                     summary.skipped_embedded_content_groups += 1;
@@ -676,6 +686,7 @@ fn extract_records(
                 Ok(())
             },
         )?;
+        summary.skipped_embedded_content_groups += skipped_content.get();
         summary.partitions.insert(name, stats);
     }
     summary.selected_ids_without_records = selected.difference(&seen_ids).copied().collect();
