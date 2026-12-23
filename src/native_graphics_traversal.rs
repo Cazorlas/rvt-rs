@@ -102,7 +102,7 @@ struct Walker<'a, 'r> {
     result: GraphicsSelection,
     visits: usize,
 }
-impl Walker<'_, '_> {
+impl<'a> Walker<'a, '_> {
     fn fail(&mut self, index: usize, message: &str) {
         self.result.diagnostics.push(TraversalDiagnostic {
             object_index: index,
@@ -283,6 +283,8 @@ impl Walker<'_, '_> {
                 self.graph = previous;
                 if curves_only {
                     self.result.excluded_non_surface_branches += 1;
+                } else if self.draws_nothing(target, symbol, path) {
+                    self.result.excluded_visibility_branches += 1;
                 } else {
                     return Err(
                         "surface-bearing component requires qualified owner/view visibility".into(),
@@ -358,6 +360,23 @@ impl Walker<'_, '_> {
             other => return Err(format!("unsupported reachable graphics class {other}")),
         }
         Ok(())
+    }
+    /// A component whose own graphics hold no visible face (a nested void) adds nothing in any view context.
+    fn draws_nothing(&mut self, target: &'a ObjectGraph, symbol: u64, path: &mut Vec<usize>) -> bool {
+        let (graph, owner) = (self.graph, self.source_owner_id);
+        let result = std::mem::take(&mut self.result);
+        (self.graph, self.source_owner_id) = (target, Some(symbol));
+        self.visit(0, IDENTITY, path);
+        (self.graph, self.source_owner_id) = (graph, owner);
+        let part = std::mem::replace(&mut self.result, result);
+        part.diagnostics.is_empty()
+            && part.selected.iter().all(|s| {
+                let graph = s.source_owner_id.and_then(|id| (self.resolver)(id));
+                graph.is_some_and(|g| {
+                    let object = &g.objects[s.object_index];
+                    object.class_name == "Geometry" && object.fields["m_pFaces"].as_array().is_some_and(Vec::is_empty)
+                })
+            })
     }
     fn only_curves(&self, index: usize, seen: &mut HashSet<usize>) -> bool {
         if seen.len() >= 128 || !seen.insert(index) {
@@ -539,5 +558,62 @@ fn condition_at_detail(class: &str, v: &Value, detail_level: i64) -> Result<bool
         Some(4) => Ok(saved <= actual),
         Some(5) => Ok(saved < actual),
         _ => Err("unsupported integer condition comparison".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native_parameters::{GraphEdge, GraphObject};
+    use serde_json::json;
+
+    const SHOWN: u64 = 557060;
+    const HIDDEN: u64 = 557092;
+
+    /// Objects in a chain: each one's pointer (offset 0, token n) leads to object n.
+    fn graph(objects: Vec<(&str, Value)>) -> ObjectGraph {
+        let edges = (1..objects.len())
+            .map(|n| GraphEdge {
+                source_object_index: n - 1, pointer_offset: 0, pointer_token: n as u32, target_object_index: n, target_class_tag: 1,
+            })
+            .collect();
+        let objects = objects.into_iter().enumerate()
+            .map(|(n, (name, fields))| GraphObject { class_tag: 1, class_name: name.into(), token: n as u32, start: 0, fields_end: 0, fields })
+            .collect();
+        ObjectGraph { consumed_bytes: 0, objects, edges }
+    }
+
+    /// GElement -> GGroup(flags) -> Geometry with `faces` faces: a family's void or solid.
+    fn part(id: u64, flags: u64, faces: usize) -> ObjectGraph {
+        let child = |token: u64| json!([{ "offset": 0, "pointer_token": token, "class_tag": 1 }]);
+        let faces = (0..faces).map(|_| json!({})).collect::<Vec<_>>();
+        graph(vec![
+            ("GElement", json!({ "m_elementId": id, "m_GInfo": { "m_flags": SHOWN }, "m_subNodes": child(1) })),
+            ("GGroup", json!({ "m_GInfo": { "m_flags": flags }, "m_subNodes": child(2) })),
+            ("Geometry", json!({ "m_GInfo": { "m_flags": SHOWN }, "m_pFaces": faces })),
+        ])
+    }
+
+    /// GElement -> GComponentRef -> InstanceInfo naming element 7.
+    fn holder() -> ObjectGraph {
+        graph(vec![
+            ("GElement", json!({ "m_elementId": 5, "m_GInfo": { "m_flags": SHOWN },
+                "m_subNodes": [{ "offset": 0, "pointer_token": 1, "class_tag": 1 }] })),
+            ("GComponentRef", json!({ "m_GInfo": { "m_flags": SHOWN },
+                "m_instanceInfo": { "offset": 0, "pointer_token": 2, "class_tag": 1 } })),
+            ("InstanceInfo", json!({ "m_GRepId": 0, "m_symbolId": { "m_id": { "m_id64": 7 } },
+                "m_cda": { "m_pDoc": { "class_tag": null, "offset": 0, "pointer_token": 1 } },
+                "m_Trf": { "m_3x3": [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]], "m_or": [0., 0., 0.] } })),
+        ])
+    }
+
+    #[test]
+    fn a_nested_void_adds_nothing_and_a_nested_solid_is_still_reported() {
+        let holder = holder();
+        for (nested, hidden, problems) in [(part(7, HIDDEN, 6), 1, 0), (part(7, SHOWN, 0), 1, 0), (part(7, SHOWN, 6), 0, 1)] {
+            let result = select_graphics_with_resolver(&holder, &|id| (id == 7).then_some(&nested));
+            assert_eq!(result.selected.len(), 0);
+            assert_eq!((result.excluded_visibility_branches, result.diagnostics.len()), (hidden, problems), "{:?}", result.diagnostics);
+        }
     }
 }
