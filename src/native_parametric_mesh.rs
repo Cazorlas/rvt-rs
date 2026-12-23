@@ -1,5 +1,6 @@
 //! Bounded UV-grid meshing for decoded parametric surfaces.
 
+use crate::native_saved_mesh::PointerIndex;
 use crate::native_parameters::ObjectGraph;
 use crate::native_parametric_surface::ParametricSurface;
 use crate::native_saved_mesh::FaceMesh;
@@ -32,14 +33,17 @@ pub(crate) struct FaceGrid {
     pub v: Vec<f64>,
     pub trim: Vec<[f64; 2]>,
     pub bounds: [[f64; 2]; 2],
-    /// T6: the ordered trim polygon when the trim is not a UV rectangle, else empty.
-    pub polygon: Vec<[f64; 2]>,
+    /// The ordered trim rings when the trim is not one UV rectangle, else empty.
+    pub rings: Vec<Vec<[f64; 2]>>,
+    /// The rings are filled in columns of v instead of u.
+    pub along_v: bool,
 }
 
 // Only complete rectangular boundaries (including analytic collapsed poles)
 // are accepted. Merely lying on the rectangle's perimeter is insufficient.
 fn ruled_surface_component(
     g: &ObjectGraph,
+    index: &PointerIndex<'_>,
     start_face: usize,
 ) -> Result<std::collections::BTreeSet<usize>> {
     // The saved graph does not consistently materialize Edge -> Face pointer
@@ -66,7 +70,7 @@ fn ruled_surface_component(
         let resolved = faces
             .iter()
             .map(|value| {
-                crate::native_saved_mesh::pointer(g, edge_index, value)
+                index.resolve(edge_index, value)
                     .ok()
                     .flatten()
             })
@@ -83,7 +87,7 @@ fn ruled_surface_component(
         // T119: an Edge linked to no loop (both m_next null; the four wire edges of a round footing's
         // side face carry one face and a null) bounds nothing; it must not taint the component.
         let disconnected = edge.fields.get("m_next").and_then(|value| value.as_array()).is_some_and(|links| {
-            links.iter().all(|link| crate::native_saved_mesh::pointer(g, edge_index, link).ok().flatten().is_none())
+            links.iter().all(|link| index.resolve(edge_index, link).ok().flatten().is_none())
         });
         if disconnected {
             continue;
@@ -112,17 +116,8 @@ fn ruled_surface_component(
     Ok(component)
 }
 
-pub(crate) fn face_grid(g: &ObjectGraph, fi: usize) -> Result<FaceGrid> {
-    use crate::native_parametric_surface::Curve;
-    use crate::native_saved_mesh::pointer;
-    let f = g.objects.get(fi).context("face index")?;
-    ensure!(f.class_name == "Face", "not Face");
-    // T119: a face region (Revit split-face / paint region) only subdivides the face for colouring; the outer
-    // loop still bounds the whole face, so the face is meshed whole.
-    ensure!(f.fields["m_faceRegions"].as_array().is_some(), "face regions need subdivision");
-    let si = pointer(g, fi, &f.fields["m_pSurf"])?.context("face surface")?;
-    let surface = ParametricSurface::read(g, si)?;
-    let li = pointer(g, fi, &f.fields["m_pFirstLoop"])?.context("face loop")?;
+/// The saved edges of one trim loop, as UV points on `fi`'s side, in loop order.
+fn trim_segments(g: &ObjectGraph, index: &PointerIndex<'_>, fi: usize, li: usize, surface: &ParametricSurface) -> Result<Vec<Vec<[f64; 2]>>> {
     let l = &g.objects[li];
     ensure!(
         ["EdgeLoop", "EdgeLoopWithChainEnvelopes"].contains(&l.class_name.as_str()),
@@ -130,14 +125,10 @@ pub(crate) fn face_grid(g: &ObjectGraph, fi: usize) -> Result<FaceGrid> {
     );
     ensure!(l.fields["m_open"] == false, "open trim loop");
     ensure!(
-        pointer(g, li, &l.fields["m_pFace"])? == Some(fi),
+        index.resolve(li, &l.fields["m_pFace"])? == Some(fi),
         "loop owner mismatch"
     );
-    ensure!(
-        pointer(g, li, &l.fields["m_nextLoop"])?.is_none(),
-        "multiple parametric trim loops unsupported"
-    );
-    let mut cur = pointer(g, li, &l.fields["m_next"])?.context("empty trim")?;
+    let mut cur = index.resolve(li, &l.fields["m_next"])?.context("empty trim")?;
     let mut seen = std::collections::BTreeSet::new();
     let mut segments = Vec::new();
     while cur != li {
@@ -148,7 +139,7 @@ pub(crate) fn face_grid(g: &ObjectGraph, fi: usize) -> Result<FaceGrid> {
         ensure!(faces.len() == 2, "edge face pair length");
         let mut side = None;
         for (i, p) in faces.iter().enumerate() {
-            if pointer(g, cur, p)? == Some(fi) {
+            if index.resolve(cur, p)? == Some(fi) {
                 ensure!(side.is_none(), "ambiguous face side");
                 side = Some(i);
             }
@@ -167,7 +158,7 @@ pub(crate) fn face_grid(g: &ObjectGraph, fi: usize) -> Result<FaceGrid> {
         }
         points.push(uv_point(&ends[1]["uv"][side])?);
         segments.push(points);
-        cur = pointer(g, cur, &e.fields["m_next"][side])?.context("null trim next")?;
+        cur = index.resolve(cur, &e.fields["m_next"][side])?.context("null trim next")?;
     }
     ensure!(segments.len() >= 2, "too few parametric edges");
     ensure!(
@@ -186,6 +177,71 @@ pub(crate) fn face_grid(g: &ObjectGraph, fi: usize) -> Result<FaceGrid> {
             }
         }
     }
+    Ok(segments)
+}
+
+/// Revit's `Application.VertexTolerance` in feet: two points closer than this are one vertex.
+pub(crate) const VERTEX_TOLERANCE: f64 = 0.0005233832795;
+
+/// Which end of the next edge continues a loop, from the distances to its first and last point: false = first, true =
+/// last. An exact meeting wins; saved edges cut by another face can miss each other by less than the vertex tolerance.
+pub(crate) fn joining_end(first: f64, last: f64) -> Option<bool> {
+    if first < 1e-7 {
+        Some(false)
+    } else if last < 1e-7 {
+        Some(true)
+    } else {
+        (first.min(last) < VERTEX_TOLERANCE).then_some(last < first)
+    }
+}
+
+/// One loop's edges joined end to end; neighbouring ends must be the same point of the surface.
+fn trim_ring(segments: &[Vec<[f64; 2]>], surface: &ParametricSurface) -> Result<Vec<[f64; 2]>> {
+    for reverse in [false, true] {
+        let mut out = segments[0].clone();
+        if reverse {
+            out.reverse();
+        }
+        let mut valid = true;
+        for seg in &segments[1..] {
+            let last = *out.last().context("empty trim polygon")?;
+            let p = surface.evaluate(last[0], last[1])?;
+            let (a, b) = (seg[0], seg[seg.len() - 1]);
+            match joining_end(distance(p, surface.evaluate(a[0], a[1])?), distance(p, surface.evaluate(b[0], b[1])?)) {
+                Some(false) => out.extend(seg.iter().skip(1).copied()),
+                Some(true) => out.extend(seg.iter().rev().skip(1).copied()),
+                None => {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if valid && out.len() >= 3 {
+            return Ok(out);
+        }
+    }
+    anyhow::bail!("disconnected parametric trim polygon")
+}
+
+pub(crate) fn face_grid(g: &ObjectGraph, index: &PointerIndex<'_>, fi: usize) -> Result<FaceGrid> {
+    use crate::native_parametric_surface::Curve;
+    let f = g.objects.get(fi).context("face index")?;
+    ensure!(f.class_name == "Face", "not Face");
+    // T119: a face region (Revit split-face / paint region) only subdivides the face for colouring; the outer
+    // loop still bounds the whole face, so the face is meshed whole.
+    ensure!(f.fields["m_faceRegions"].as_array().is_some(), "face regions need subdivision");
+    let si = index.resolve(fi, &f.fields["m_pSurf"])?.context("face surface")?;
+    let surface = ParametricSurface::read(g, si)?;
+    let li = index.resolve(fi, &f.fields["m_pFirstLoop"])?.context("face loop")?;
+    let segments = trim_segments(g, index, fi, li, &surface)?;
+    let mut others = Vec::new();
+    let mut listed = std::collections::BTreeSet::from([li]);
+    let mut next = index.resolve(li, &g.objects[li].fields["m_nextLoop"])?;
+    while let Some(other) = next {
+        ensure!(listed.insert(other), "trim loop list cycle");
+        others.push(trim_segments(g, index, fi, other, &surface)?);
+        next = index.resolve(other, &g.objects[other].fields["m_nextLoop"])?;
+    }
     let mut closes = false;
     for reverse in [false, true] {
         let first = if reverse {
@@ -203,34 +259,34 @@ pub(crate) fn face_grid(g: &ObjectGraph, fi: usize) -> Result<FaceGrid> {
             let p = surface.evaluate(last[0], last[1])?;
             let a = seg[0];
             let b = *seg.last().unwrap();
-            if distance(p, surface.evaluate(a[0], a[1])?) < 1e-7 {
-                last = b;
-            } else if distance(p, surface.evaluate(b[0], b[1])?) < 1e-7 {
-                last = a;
-            } else {
-                valid = false;
-                break;
+            match joining_end(distance(p, surface.evaluate(a[0], a[1])?), distance(p, surface.evaluate(b[0], b[1])?)) {
+                Some(false) => last = b,
+                Some(true) => last = a,
+                None => {
+                    valid = false;
+                    break;
+                }
             }
         }
         if valid
             && distance(
                 surface.evaluate(first[0], first[1])?,
                 surface.evaluate(last[0], last[1])?,
-            ) < 1e-7
+            ) < VERTEX_TOLERANCE
         {
             closes = true;
             break;
         }
     }
     ensure!(closes, "disconnected parametric trim in model coordinates");
-    let trim = segments.iter().flatten().copied().collect::<Vec<_>>();
+    let trim = segments.iter().chain(others.iter().flatten()).flatten().copied().collect::<Vec<_>>();
     let min = std::array::from_fn(|k| trim.iter().map(|p| p[k]).fold(f64::INFINITY, f64::min));
     let max = std::array::from_fn(|k| trim.iter().map(|p| p[k]).fold(f64::NEG_INFINITY, f64::max));
     ensure!(
         max[0] > min[0] && max[1] > min[1],
         "degenerate parametric domain"
     );
-    let mut rectangular = true;
+    let mut rectangular = others.is_empty();
     let mut sides: [Vec<[f64; 2]>; 4] = std::array::from_fn(|_| Vec::new());
     for seg in &segments {
         for pair in seg.windows(2) {
@@ -254,43 +310,20 @@ pub(crate) fn face_grid(g: &ObjectGraph, fi: usize) -> Result<FaceGrid> {
             sides[side].push([a[axis].min(b[axis]), a[axis].max(b[axis])]);
         }
     }
-    let mut polygon = Vec::<[f64; 2]>::new();
+    let mut rings = Vec::new();
     if !rectangular {
-        for reverse in [false, true] {
-            let mut out = segments[0].clone();
-            if reverse {
-                out.reverse();
-            }
-            let mut valid = true;
-            for seg in &segments[1..] {
-                let last = *out.last().context("empty trim polygon")?;
-                let p = surface.evaluate(last[0], last[1])?;
-                let (a, b) = (seg[0], seg[seg.len() - 1]);
-                if distance(p, surface.evaluate(a[0], a[1])?) < 1e-7 {
-                    out.extend(seg.iter().skip(1).copied());
-                } else if distance(p, surface.evaluate(b[0], b[1])?) < 1e-7 {
-                    out.extend(seg.iter().rev().skip(1).copied());
-                } else {
-                    valid = false;
-                    break;
-                }
-            }
-            if valid {
-                polygon = out;
-                break;
-            }
+        rings.push(trim_ring(&segments, &surface)?);
+        for other in &others {
+            rings.push(trim_ring(other, &surface)?);
         }
-        ensure!(polygon.len() >= 3, "disconnected parametric trim polygon");
     }
     for (side, intervals) in sides.iter_mut().enumerate().filter(|_| rectangular) {
         let axis = if side % 2 == 0 { 0 } else { 1 };
         if intervals.is_empty() {
             // A revolution's horizontal UV edge can collapse to a pole. The
             // half-turn distance is exactly twice the profile's radial norm.
-            ensure!(
-                axis == 0 && matches!(surface, ParametricSurface::SurfRev { .. }),
-                "missing rectangular trim side"
-            );
+            // So can a ruled surface's side that is a point.
+            ensure!(axis == 0, "missing rectangular trim side");
             let v = if side == 0 { min[1] } else { max[1] };
             let a = surface.evaluate(min[0], v)?;
             let b = surface.evaluate((min[0] + max[0]) * 0.5, v)?;
@@ -317,7 +350,12 @@ pub(crate) fn face_grid(g: &ObjectGraph, fi: usize) -> Result<FaceGrid> {
     let angular = |r: f64| {
         (4. * (CHORD / (2. * r.max(CHORD))).min(1.).sqrt().asin()).min(std::f64::consts::FRAC_PI_2)
     };
+    let mut lines: [Vec<f64>; 2] = Default::default();
     let (du, dv) = match &surface {
+        ParametricSurface::HermiteSurf { us, vs, nodes, .. } => {
+            lines = ParametricSurface::spline_axes(us, vs, nodes, CHORD);
+            (f64::INFINITY, f64::INFINITY)
+        }
         ParametricSurface::SurfRev { profile, .. } => match profile {
             Curve::Line {
                 origin, direction, ..
@@ -329,16 +367,17 @@ pub(crate) fn face_grid(g: &ObjectGraph, fi: usize) -> Result<FaceGrid> {
                 (angular(radius), 1. / length(*direction))
             }
             Curve::Hermite { .. } => anyhow::bail!("spline revolution profile unsupported"),
-            Curve::Arc { center, radius, .. } => (
-                angular(center[0].hypot(center[1]) + 2. * radius),
-                angular(*radius),
+            Curve::Arc { center, radius, radius_y, .. } => (
+                angular(center[0].hypot(center[1]) + 2. * radius.max(*radius_y)),
+                angular(radius.max(*radius_y)),
             ),
         },
         ParametricSurface::RuledSurf { .. } => {
             // A shared normalized grid across ruled patches preserves their
             // common straight generator edges even when profile lengths differ.
             let mut n = 1.0_f64;
-            let component = ruled_surface_component(g, fi)?;
+            let mut across = 1.0_f64;
+            let component = ruled_surface_component(g, index, fi)?;
             for i in component.into_iter().filter(|i| {
                 g.objects
                     .get(*i)
@@ -346,7 +385,7 @@ pub(crate) fn face_grid(g: &ObjectGraph, fi: usize) -> Result<FaceGrid> {
                     .is_some()
             }) {
                 let Some(surface_index) =
-                    crate::native_saved_mesh::pointer(g, i, &g.objects[i].fields["m_pSurf"])?
+                    index.resolve(i, &g.objects[i].fields["m_pSurf"])?
                 else {
                     continue;
                 };
@@ -360,15 +399,21 @@ pub(crate) fn face_grid(g: &ObjectGraph, fi: usize) -> Result<FaceGrid> {
                     if matches!(profile1, Curve::Arc { .. } | Curve::Hermite { .. })
                         || matches!(profile2, Curve::Arc { .. } | Curve::Hermite { .. })
                     {
+                        let mut pieces = 1.0_f64;
                         for profile in [profile1, profile2] {
-                            n = n.max(match profile {
-                                Curve::Arc { radius, range, .. } => ((range[1] - range[0]).abs() / angular(*radius)).ceil(),
+                            pieces = pieces.max(match profile {
+                                Curve::Arc { radius, radius_y, range, .. } => ((range[1] - range[0]).abs() / angular(radius.max(*radius_y))).ceil(),
                                 Curve::Hermite { nodes, range } => Curve::spline_pieces(nodes, *range, CHORD),
                                 Curve::Line { direction, range, .. } => {
                                     length(std::array::from_fn(|k| direction[k] * (range[1] - range[0]))).ceil()
                                 }
                             });
                         }
+                        n = n.max(pieces);
+                        // From one profile to the other the surface is straight: only its twist needs cuts, and a cell of a
+                        // bilinear patch leaves its corners' plane by a quarter of the twist across it. Profiles of unlike
+                        // shape (a line and an arc) would ask for more than the curve itself; the curve's count is enough.
+                        across = across.max((s.ruled_twist() / (4. * CHORD * pieces)).ceil().min(pieces));
                         continue;
                     }
                 }
@@ -393,15 +438,18 @@ pub(crate) fn face_grid(g: &ObjectGraph, fi: usize) -> Result<FaceGrid> {
                 let da = std::array::from_fn(|k| a[k] * (ra[1] - ra[0]));
                 let db = std::array::from_fn(|k| b[k] * (rb[1] - rb[0]));
                 let mixed = length(std::array::from_fn(|k| da[k] - db[k]));
-                n = n
-                    .max((mixed / CHORD).sqrt().ceil())
+                let pieces = (mixed / CHORD)
+                    .sqrt()
+                    .ceil()
                     .max(length(da).ceil())
                     .max(length(db).ceil());
+                n = n.max(pieces);
+                across = across.max(pieces);
             }
-            (1. / n, 1. / n)
+            (1. / n, 1. / across)
         }
     };
-    let axis = |k: usize, step: f64| -> Result<Vec<f64>> {
+    let axis = |k: usize, step: f64, with_trim: bool| -> Result<Vec<f64>> {
         let count = ((max[k] - min[k]) / step).ceil().max(1.);
         ensure!(
             count.is_finite() && count <= 10000.,
@@ -411,32 +459,52 @@ pub(crate) fn face_grid(g: &ObjectGraph, fi: usize) -> Result<FaceGrid> {
         let mut a = (0..=count)
             .map(|i| min[k] + (max[k] - min[k]) * i as f64 / count as f64)
             .collect::<Vec<_>>();
-        a.extend(trim.iter().map(|p| p[k]));
+        if with_trim {
+            a.extend(trim.iter().map(|p| p[k]));
+        }
+        a.extend(lines[k].iter().filter(|t| **t > min[k] && **t < max[k]));
         a.sort_by(f64::total_cmp);
         a.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
         Ok(a)
     };
+    let (mut u, mut v) = (axis(0, du, true)?, axis(1, dv, true)?);
+    let mut along_v = false;
+    if !rings.is_empty() {
+        // Every ring point starts a column, so only the columns need the trim values: the direction with fewer cells wins.
+        let (bare_u, bare_v) = (axis(0, du, false)?, axis(1, dv, false)?);
+        along_v = v.len() * bare_u.len() < u.len() * bare_v.len();
+        if along_v {
+            u = bare_u;
+        } else {
+            v = bare_v;
+        }
+    }
     Ok(FaceGrid {
-        u: axis(0, du)?,
-        v: axis(1, dv)?,
+        u,
+        v,
+        along_v,
         surface,
         trim,
         bounds: [min, max],
-        polygon,
+        rings,
     })
 }
 
-pub fn face(g: &ObjectGraph, fi: usize) -> Result<FaceMesh> {
-    let grid = face_grid(g, fi)?;
+pub(crate) fn face(g: &ObjectGraph, index: &PointerIndex<'_>, fi: usize) -> Result<FaceMesh> {
+    let grid = face_grid(g, index, fi)?;
     let f = &g.objects[fi];
     let flags = f.fields["m_faceFlags_v9"].as_u64().context("face flags")?;
-    if !grid.polygon.is_empty() {
-        let (uvs, mut triangles) = crate::native_saved_mesh::clip_trim_grid(&grid.polygon, &grid.u, &grid.v)?;
-        let orient = flags & 2 == 0;
-        let surface_orient = match &grid.surface {
-            ParametricSurface::SurfRev { orient, .. } | ParametricSurface::RuledSurf { orient, .. } => *orient,
+    if !grid.rings.is_empty() {
+        let fill = crate::native_saved_mesh::fill_rings;
+        let (uvs, mut triangles) = if grid.along_v {
+            let turned: Vec<Vec<_>> = grid.rings.iter().map(|r| r.iter().map(|p| [p[1], p[0]]).collect()).collect();
+            let (points, triangles) = fill(&turned, &grid.v, &grid.u)?;
+            (points.iter().map(|p| [p[1], p[0]]).collect(), triangles.iter().map(|t| [t[0], t[2], t[1]]).collect())
+        } else {
+            fill(&grid.rings, &grid.u, &grid.v)?
         };
-        if surface_orient != orient {
+        let orient = flags & 2 == 0;
+        if grid.surface.orientation() != orient {
             for t in &mut triangles {
                 t.swap(1, 2);
             }
@@ -596,11 +664,7 @@ pub fn tessellate_uv(
             .checked_mul(2)
             .ok_or_else(|| anyhow::anyhow!("parametric triangle count overflow"))?,
     );
-    let surface_orient = match surface {
-        ParametricSurface::SurfRev { orient, .. } | ParametricSurface::RuledSurf { orient, .. } => {
-            *orient
-        }
-    };
+    let surface_orient = surface.orientation();
     let winding = surface_orient == orient;
     let stride = u_knots.len();
     for j in 0..v_knots.len() - 1 {
@@ -650,4 +714,18 @@ pub fn tessellate_uv(
         normals,
         triangles,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::joining_end;
+
+    #[test]
+    fn a_loop_continues_at_the_nearest_end_within_the_vertex_tolerance() {
+        assert_eq!(joining_end(0., 0.), Some(false));
+        assert_eq!(joining_end(3., 0.), Some(true));
+        assert_eq!(joining_end(3., 2e-5), Some(true));
+        assert_eq!(joining_end(4e-4, 2e-5), Some(true));
+        assert_eq!(joining_end(3., 1e-3), None);
+    }
 }

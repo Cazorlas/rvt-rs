@@ -43,13 +43,13 @@ impl Default for CylinderTessellationProfile {
         }
     }
 }
-struct PointerIndex<'a> {
+pub(crate) struct PointerIndex<'a> {
     graph: &'a ObjectGraph,
     edges: BTreeMap<(usize, usize), Vec<usize>>,
     tokens: BTreeMap<u64, Vec<usize>>,
 }
 impl<'a> PointerIndex<'a> {
-    fn new(graph: &'a ObjectGraph) -> Self {
+    pub(crate) fn new(graph: &'a ObjectGraph) -> Self {
         let mut edges: BTreeMap<_, Vec<_>> = BTreeMap::new();
         let mut tokens: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for (i, e) in graph.edges.iter().enumerate() {
@@ -67,7 +67,7 @@ impl<'a> PointerIndex<'a> {
             tokens,
         }
     }
-    fn resolve(&self, source: usize, v: &Value) -> Result<Option<usize>> {
+    pub(crate) fn resolve(&self, source: usize, v: &Value) -> Result<Option<usize>> {
         let g = self.graph;
         let t = v["pointer_token"]
             .as_u64()
@@ -158,8 +158,11 @@ fn point<const N: usize>(v: &Value) -> Result<[f64; N]> {
     }
     Ok(p)
 }
+fn gap(a: [f64; 2], b: [f64; 2]) -> f64 {
+    (a[0] - b[0]).hypot(a[1] - b[1])
+}
 fn close(a: [f64; 2], b: [f64; 2]) -> bool {
-    (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-7
+    gap(a, b) < 1e-7
 }
 fn cross(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
     (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
@@ -254,13 +257,13 @@ fn refined_plane_edge(
         .resolve(other, &g.objects[other].fields["m_pSurf"])?
         .context("shared edge surface missing")?;
     let kind = g.objects[other_surface].class_name.as_str();
-    if !matches!(kind, "CylSurf" | "SurfRev" | "RuledSurf") {
+    if !matches!(kind, "CylSurf" | "ConeSurf" | "SurfRev" | "RuledSurf" | "HermiteSurf") {
         return Ok(original);
     }
     type SurfaceEval = Box<dyn Fn([f64; 2]) -> Result<[f64; 3]>>;
     let (u_values, v_values, evaluate): (Vec<f64>, Vec<f64>, SurfaceEval) = if kind == "CylSurf" {
         let profile = CylinderTessellationProfile::default();
-        let mesh = cylinder_face(g, other, profile)?;
+        let mesh = cylinder_face_indexed(g, index, other, profile)?;
         let cylinder = mesh
             .analytic_surface
             .context("cylinder analytic metadata missing")?;
@@ -299,7 +302,7 @@ fn refined_plane_edge(
         });
         (us, vs, eval)
     } else {
-        let grid = crate::native_parametric_mesh::face_grid(g, other)?;
+        let grid = crate::native_parametric_mesh::face_grid(g, index, other)?;
         (
             grid.u,
             grid.v,
@@ -420,7 +423,9 @@ fn ring(
     face: usize,
     li: usize,
 ) -> Result<Vec<[f64; 2]>> {
-    ring_impl(g, index, face, li, false)
+    let out = ring_impl(g, index, face, li, false)?;
+    ensure!(!out.is_empty(), "degenerate boundary");
+    Ok(out)
 }
 fn ring_impl(
     g: &ObjectGraph,
@@ -474,7 +479,9 @@ fn ring_impl(
         }
         pts.push(point::<2>(&endpoints[1]["uv"][side])?);
         if refine_plane {
-            pts = refined_plane_edge(g, index, face, cur, side, pts)?;
+            // The saved samples are right by themselves: a neighbour that cannot be sampled along this edge costs a
+            // hairline gap there, not the face.
+            pts = refined_plane_edge(g, index, face, cur, side, pts.clone()).unwrap_or(pts);
         }
         segments.push(pts);
         cur = index
@@ -498,16 +505,17 @@ fn ring_impl(
         let mut valid = true;
         for s in &segments[1..] {
             let last = *out.last().unwrap();
-            if close(last, s[0]) {
-                out.extend_from_slice(&s[1..])
-            } else if close(last, *s.last().unwrap()) {
-                out.extend(s.iter().rev().skip(1).copied())
-            } else {
-                valid = false;
-                break;
+            let end = s[s.len() - 1];
+            match crate::native_parametric_mesh::joining_end(gap(last, s[0]), gap(last, end)) {
+                Some(false) => out.extend_from_slice(&s[1..]),
+                Some(true) => out.extend(s.iter().rev().skip(1).copied()),
+                None => {
+                    valid = false;
+                    break;
+                }
             }
         }
-        if valid && close(out[0], *out.last().unwrap()) {
+        if valid && gap(out[0], out[out.len() - 1]) < crate::native_parametric_mesh::VERTEX_TOLERANCE {
             out.pop();
             output = Some(out);
             break;
@@ -515,10 +523,10 @@ fn ring_impl(
     }
     let mut out = output.context("disconnected UV boundary")?;
     out.dedup_by(|a, b| close(*a, *b));
-    ensure!(
-        out.len() >= 3 && area(&out).abs() > 1e-12,
-        "degenerate boundary"
-    );
+    // A loop without area bounds nothing.
+    if out.len() < 3 || area(&out).abs() <= 1e-12 {
+        out.clear();
+    }
     Ok(out)
 }
 
@@ -564,14 +572,15 @@ fn face_indexed(g: &ObjectGraph, index: &PointerIndex<'_>, fi: usize) -> Result<
         .context("face surface")?;
     let p = &g.objects[pi];
     if p.class_name == "CylSurf" {
-        return Ok(Some(cylinder_face(
+        return Ok(Some(cylinder_face_indexed(
             g,
+            index,
             fi,
             CylinderTessellationProfile::default(),
         )?));
     }
-    if matches!(p.class_name.as_str(), "SurfRev" | "RuledSurf") {
-        return Ok(Some(crate::native_parametric_mesh::face(g, fi)?));
+    if matches!(p.class_name.as_str(), "ConeSurf" | "SurfRev" | "RuledSurf" | "HermiteSurf") {
+        return Ok(Some(crate::native_parametric_mesh::face(g, index, fi)?));
     }
     ensure!(
         p.class_name == "Plane",
@@ -599,11 +608,17 @@ fn face_indexed(g: &ObjectGraph, index: &PointerIndex<'_>, fi: usize) -> Result<
     let mut seen = BTreeSet::new();
     loop {
         ensure!(seen.insert(li), "loop-list cycle");
-        loops.push(ring_impl(g, index, fi, li, true)?);
+        let ring = ring_impl(g, index, fi, li, true)?;
+        if !ring.is_empty() {
+            loops.push(ring);
+        }
         match index.resolve(li, &g.objects[li].fields["m_nextLoop"])? {
             Some(next) => li = next,
             None => break,
         }
+    }
+    if loops.is_empty() {
+        return Ok(None);
     }
     // A face can contain multiple disconnected outer rings, with nested holes.
     let depths: Vec<_> = loops
@@ -668,7 +683,25 @@ fn face_indexed(g: &ObjectGraph, index: &PointerIndex<'_>, fi: usize) -> Result<
         earcut_triangles.retain(|t| {
             cross(pts[t[0] as usize], pts[t[1] as usize], pts[t[2] as usize]).abs() > 1e-12
         });
-        retain_boundary_points(&pts, &boundary_edges, &mut earcut_triangles)?;
+        let ear_area = |triangles: &[[u32; 3]]| -> f64 {
+            triangles
+                .iter()
+                .map(|t| cross(pts[t[0] as usize], pts[t[1] as usize], pts[t[2] as usize]).abs() / 2.)
+                .sum()
+        };
+        // Ear clipping drops boundary points or area on some real faces (near-touching rings, long slivers); the
+        // column fill does not, but makes more triangles, so it only takes those.
+        if retain_boundary_points(&pts, &boundary_edges, &mut earcut_triangles).is_err()
+            || (ear_area(&earcut_triangles) - expected).abs() > 1e-7 * expected.max(1.)
+        {
+            let mut rings = vec![outer.clone()];
+            rings.extend((0..loops.len()).filter(|j| depths[*j] == depths[i] + 1 && inside(loops[*j][0], outer)).map(|j| loops[j].clone()));
+            let range = |k: usize| {
+                let values = outer.iter().map(|p| p[k]);
+                [values.clone().fold(f64::INFINITY, f64::min), values.fold(f64::NEG_INFINITY, f64::max)]
+            };
+            (pts, earcut_triangles) = fill_rings(&rings, &range(0), &range(1))?;
+        }
         let mut sum = 0.;
         let base = vertices.len() as u32;
         for t in &mut earcut_triangles {
@@ -714,66 +747,96 @@ fn face_indexed(g: &ObjectGraph, index: &PointerIndex<'_>, fi: usize) -> Result<
     }))
 }
 
-/// T6: the cells of a UV grid clipped to a saved trim polygon that is not an axis-aligned rectangle (a cylinder or
-/// ruled face cut on a slope: C8X11.5 fillet ends, floor 935216). Returns UV points and counter-clockwise triangles;
-/// their total area must equal the polygon's, else the face stays unsupported.
-pub(crate) fn clip_trim_grid(trim: &[[f64; 2]], us: &[f64], vs: &[f64]) -> Result<(Vec<[f64; 2]>, Vec<[u32; 3]>)> {
-    let clip = |input: Vec<[f64; 2]>, axis: usize, bound: f64, sign: f64| {
-        let mut out = Vec::new();
+/// The part of a UV grid inside the saved trim rings (outer rings and holes, even-odd). Every ring point starts a new
+/// column, so an edge crosses a column from side to side and each column is a stack of trapezoids: no ear clipping, which
+/// lost slivers on real faces. Returns UV points and counter-clockwise triangles; their total area must equal the rings',
+/// else the face stays unsupported.
+pub(crate) fn fill_rings(rings: &[Vec<[f64; 2]>], us: &[f64], vs: &[f64]) -> Result<(Vec<[f64; 2]>, Vec<[u32; 3]>)> {
+    let mut columns = us.to_vec();
+    columns.extend(rings.iter().flatten().map(|p| p[0]));
+    columns.sort_by(f64::total_cmp);
+    columns.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
+    ensure!(
+        us.len() >= 2 && vs.len() >= 2 && (columns.len() - 1).saturating_mul(vs.len() - 1) <= 100_000,
+        "clipped trim grid too large"
+    );
+    let expected: f64 = rings
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let depth = rings.iter().enumerate().filter(|(j, s)| *j != i && inside(r[0], s)).count();
+            if depth % 2 == 0 { area(r).abs() } else { -area(r).abs() }
+        })
+        .sum();
+    // Keep the part of a convex polygon above (sign 1) or below (sign -1) a v line.
+    let cut = |input: &[[f64; 2]], bound: f64, sign: f64| {
+        let mut out = Vec::with_capacity(input.len() + 1);
         for i in 0..input.len() {
             let (a, b) = (input[i], input[(i + 1) % input.len()]);
-            let (da, db) = (sign * (a[axis] - bound), sign * (b[axis] - bound));
+            let (da, db) = (sign * (a[1] - bound), sign * (b[1] - bound));
             if da >= 0. {
                 out.push(a);
             }
             if (da > 0. && db < 0.) || (da < 0. && db > 0.) {
-                let t = da / (da - db);
-                let mut p = [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
-                p[axis] = bound;
-                out.push(p);
+                out.push([a[0] + da / (da - db) * (b[0] - a[0]), bound]);
             }
         }
         out
     };
-    ensure!(
-        us.len() >= 2 && vs.len() >= 2 && (us.len() - 1).saturating_mul(vs.len() - 1) <= 100_000,
-        "clipped trim grid too large"
-    );
     let (mut points, mut triangles, mut sum) = (Vec::new(), Vec::new(), 0.);
-    for u in us.windows(2) {
-        for v in vs.windows(2) {
-            let piece = clip(clip(trim.to_vec(), 0, u[0], 1.), 0, u[1], -1.);
-            let mut piece = clip(clip(piece, 1, v[0], 1.), 1, v[1], -1.);
-            piece.dedup_by(|a, b| close(*a, *b));
-            while piece.len() > 1 && close(piece[0], piece[piece.len() - 1]) {
-                piece.pop();
+    for column in columns.windows(2) {
+        let (left, right) = (column[0], column[1]);
+        let middle = (left + right) / 2.;
+        let mut crossings: Vec<[f64; 3]> = Vec::new();
+        for r in rings {
+            for i in 0..r.len() {
+                let (a, b) = (r[i], r[(i + 1) % r.len()]);
+                if (a[0] < middle) != (b[0] < middle) {
+                    let at = |u: f64| a[1] + ((u - a[0]) / (b[0] - a[0])).clamp(0., 1.) * (b[1] - a[1]);
+                    crossings.push([at(middle), at(left), at(right)]);
+                }
             }
-            if piece.len() < 3 || area(&piece).abs() <= 1e-12 {
-                continue;
-            }
-            let mut ts = Vec::<u32>::new();
-            earcut::Earcut::new().earcut(piece.iter().copied(), &[] as &[u32], &mut ts);
-            let mut cell: Vec<[u32; 3]> = ts.chunks_exact(3).map(|t| [t[0], t[1], t[2]]).collect();
-            cell.retain(|t| cross(piece[t[0] as usize], piece[t[1] as usize], piece[t[2] as usize]).abs() > 1e-12);
-            let count = piece.len() as u32;
-            let edges: BTreeSet<(u32, u32)> = (0..count)
-                .map(|a| (a.min((a + 1) % count), a.max((a + 1) % count)))
-                .collect();
-            retain_boundary_points(&piece, &edges, &mut cell)?;
-            let base = points.len() as u32;
-            for t in cell {
-                let a = cross(piece[t[0] as usize], piece[t[1] as usize], piece[t[2] as usize]);
-                if a.abs() <= 1e-12 {
+        }
+        crossings.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        ensure!(crossings.len().is_multiple_of(2), "open trim ring");
+        for pair in crossings.chunks_exact(2) {
+            let (low, high) = (pair[0], pair[1]);
+            let quad = [[left, low[1]], [right, low[2]], [right, high[2]], [left, high[1]]];
+            let (bottom, top) = (low[1].min(low[2]), high[1].max(high[2]));
+            for (k, v) in vs.windows(2).enumerate() {
+                // The first and last rows also take what rounding left just outside the grid.
+                let (first, last) = (k == 0, k + 2 == vs.len());
+                if (v[1] <= bottom && !last) || (v[0] >= top && !first) {
                     continue;
                 }
-                sum += a.abs() / 2.;
-                let t = if a > 0. { t } else { [t[0], t[2], t[1]] };
-                triangles.push([base + t[0], base + t[1], base + t[2]]);
+                let mut piece = quad.to_vec();
+                if !first {
+                    piece = cut(&piece, v[0], 1.);
+                }
+                if !last {
+                    piece = cut(&piece, v[1], -1.);
+                }
+                piece.dedup();
+                while piece.len() > 1 && piece[0] == piece[piece.len() - 1] {
+                    piece.pop();
+                }
+                if piece.len() < 3 {
+                    continue;
+                }
+                sum += area(&piece);
+                let base = points.len() as u32;
+                let before = triangles.len();
+                for i in 1..piece.len() - 1 {
+                    if cross(piece[0], piece[i], piece[i + 1]) > 1e-12 {
+                        triangles.push([base, base + i as u32, base + i as u32 + 1]);
+                    }
+                }
+                if triangles.len() > before {
+                    points.extend(piece);
+                }
             }
-            points.extend(piece);
         }
     }
-    let expected = area(trim).abs();
     ensure!(
         !triangles.is_empty() && (sum - expected).abs() <= 1e-7 * expected.max(1.),
         "clipped trim area mismatch: {sum} vs {expected}"
@@ -788,6 +851,14 @@ pub fn cylinder_face(
     fi: usize,
     profile: CylinderTessellationProfile,
 ) -> Result<FaceMesh> {
+    cylinder_face_indexed(g, &PointerIndex::new(g), fi, profile)
+}
+fn cylinder_face_indexed(
+    g: &ObjectGraph,
+    index: &PointerIndex<'_>,
+    fi: usize,
+    profile: CylinderTessellationProfile,
+) -> Result<FaceMesh> {
     ensure!(
         profile.chord_error.is_finite() && profile.chord_error > 0.,
         "invalid cylinder chord error"
@@ -796,7 +867,6 @@ pub fn cylinder_face(
         profile.max_v_edge.is_finite() && profile.max_v_edge > 0.,
         "invalid cylinder V edge"
     );
-    let index = PointerIndex::new(g);
     let face = g.objects.get(fi).context("face index")?;
     ensure!(face.class_name == "Face", "not Face");
     // T119: see native_parametric_mesh.rs, a face region does not change the face's boundary.
@@ -868,16 +938,16 @@ pub fn cylinder_face(
             && v_range[1] > v_range[0],
         "invalid cylinder envelope or seam crossing"
     );
-    let loop_index = index
-        .resolve(fi, &face.fields["m_pFirstLoop"])?
-        .context("cylinder trim loop")?;
-    ensure!(
-        index
-            .resolve(loop_index, &g.objects[loop_index].fields["m_nextLoop"])?
-            .is_none(),
-        "multiple cylinder trim loops unsupported"
-    );
-    let trim_uv = ring(g, &index, fi, loop_index)?;
+    let mut next = index.resolve(fi, &face.fields["m_pFirstLoop"])?;
+    ensure!(next.is_some(), "cylinder trim loop");
+    let mut seen = BTreeSet::new();
+    let mut rings = Vec::new();
+    while let Some(loop_index) = next {
+        ensure!(seen.insert(loop_index), "loop-list cycle");
+        rings.push(ring(g, index, fi, loop_index)?);
+        next = index.resolve(loop_index, &g.objects[loop_index].fields["m_nextLoop"])?;
+    }
+    let trim_uv = rings.concat();
     ensure!(!trim_uv.is_empty(), "empty cylinder trim");
     let mut trim_min = [f64::INFINITY; 2];
     let mut trim_max = [f64::NEG_INFINITY; 2];
@@ -893,7 +963,7 @@ pub fn cylinder_face(
     );
     let tol = 1e-7;
     // T6: a trim with an edge off its UV bounding box is meshed from the saved polygon.
-    let rectangular = trim_uv.iter().zip(trim_uv.iter().cycle().skip(1)).all(|(a, b)| {
+    let rectangular = rings.len() == 1 && trim_uv.iter().zip(trim_uv.iter().cycle().skip(1)).all(|(a, b)| {
         [0, 1].iter().any(|&k| {
             [trim_min[k], trim_max[k]].iter().any(|&side| (a[k] - side).abs() < tol && (b[k] - side).abs() < tol)
         })
@@ -906,7 +976,7 @@ pub fn cylinder_face(
         );
         let step = (4. * (profile.chord_error / (2. * radius)).min(1.).sqrt().asin()).min(std::f64::consts::FRAC_PI_2);
         let u_values = tessellation_axis(trim_min[0], trim_max[0], step, trim_uv.iter().map(|p| p[0]))?;
-        let (uvs, mut triangles) = clip_trim_grid(&trim_uv, &u_values, &[trim_min[1], trim_max[1]])?;
+        let (uvs, mut triangles) = fill_rings(&rings, &u_values, &[trim_min[1], trim_max[1]])?;
         let orient = surface.fields["m_orientFlag"].as_bool().context("cylinder orientation")?
             ^ (face.fields["m_faceFlags_v9"].as_u64().context("face flags")? & 2 != 0);
         if !orient {
@@ -1182,9 +1252,10 @@ pub fn graphics_with_resolver_at_detail<'a>(
                 }
             },
         };
-        let index = pointer_indices
+        let (index, references) = pointer_indices
             .entry(selected.source_owner_id)
-            .or_insert_with(|| PointerIndex::new(g));
+            .or_insert_with(|| (PointerIndex::new(g), std::cell::OnceCell::new()));
+        let index = &*index;
         let oi = selected.object_index;
         let obj = &g.objects[oi];
         let mut decoded = Vec::new();
@@ -1214,7 +1285,9 @@ pub fn graphics_with_resolver_at_detail<'a>(
                             })
                         }
                         None => {
-                            if crate::native_empty_faces::is_observed_empty_trim_face(g, fi) {
+                            let references = references
+                                .get_or_init(|| crate::native_empty_faces::FaceReferences::new(g, index));
+                            if crate::native_empty_faces::is_empty_trim_face(g, index, references, fi) {
                                 out.empty_trim_faces += 1;
                             } else {
                                 out.unbounded_faces += 1;
@@ -1368,4 +1441,55 @@ fn transform(p: &mut Primitive, m: [[f64; 4]; 4]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn filled(rings: &[Vec<[f64; 2]>], us: &[f64], vs: &[f64]) -> (Vec<[f64; 2]>, Vec<[u32; 3]>, f64) {
+        let (points, triangles) = fill_rings(rings, us, vs).unwrap();
+        let mut total = 0.;
+        for t in &triangles {
+            let doubled = cross(points[t[0] as usize], points[t[1] as usize], points[t[2] as usize]);
+            assert!(doubled > 0., "clockwise triangle");
+            total += doubled / 2.;
+        }
+        (points, triangles, total)
+    }
+
+    #[test]
+    fn a_hole_stays_open_whatever_way_it_is_drawn() {
+        let outer = vec![[0., 0.], [10., 0.], [10., 6.], [0., 6.]];
+        let mut hole = vec![[3., 2.], [5., 1.], [7., 3.], [5., 5.]];
+        for _ in 0..2 {
+            let rings = [outer.clone(), hole.clone()];
+            let (points, triangles, total) = filled(&rings, &[0., 2.5, 5., 7.5, 10.], &[0., 3., 6.]);
+            assert!((total - (60. - area(&hole).abs())).abs() < 1e-9, "{total}");
+            for t in &triangles {
+                let c = std::array::from_fn(|k| t.iter().map(|i| points[*i as usize][k]).sum::<f64>() / 3.);
+                assert!(!inside(c, &hole), "triangle in the hole at {c:?}");
+            }
+            hole.reverse();
+        }
+    }
+
+    #[test]
+    fn a_concave_trim_keeps_its_area_and_the_grid_rows() {
+        let ring = vec![[0., 0.], [8., 0.], [8., 5.], [5., 5.], [4., 1.], [3., 5.], [0., 5.]];
+        let expected = area(&ring).abs();
+        let (points, triangles, total) = filled(&[ring], &[0., 4., 8.], &[0., 2., 5.]);
+        assert!((total - expected).abs() < 1e-9, "{total} {expected}");
+        for t in &triangles {
+            let v = t.map(|i| points[i as usize][1]);
+            assert!(v.iter().all(|v| *v <= 2. + 1e-12) || v.iter().all(|v| *v >= 2. - 1e-12), "triangle spans a row");
+        }
+    }
+
+    #[test]
+    fn rings_that_cross_are_refused() {
+        let a = vec![[0., 0.], [4., 0.], [4., 4.], [0., 4.]];
+        let b = vec![[2., 1.], [6., 1.], [6., 3.], [2., 3.]];
+        assert!(fill_rings(&[a, b], &[0., 6.], &[0., 4.]).is_err());
+    }
 }

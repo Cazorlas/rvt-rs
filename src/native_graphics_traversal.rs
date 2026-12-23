@@ -180,7 +180,8 @@ impl Walker<'_, '_> {
                 world_transform: matrix,
                 path: path.clone(),
             }),
-            "GElement" | "GGroup" | "GFilter" => {
+            // GGTag is a tagged group: a Toposolid keeps one around each of its shape points.
+            "GElement" | "GGroup" | "GGTag" | "GFilter" => {
                 let children = self.children(index)?;
                 if obj.class_name == "GFilter" {
                     if children.is_empty() {
@@ -365,7 +366,7 @@ impl Walker<'_, '_> {
         let result = match self.graph.objects[index].class_name.as_str() {
             "GLine" | "GArc" | "GEllipse" | "GCurve" | "GNurbSpline" | "GPolyLine"
             | "GPolyline" | "GPoint" => true,
-            "GElement" | "GGroup" | "GFilter" => self
+            "GElement" | "GGroup" | "GGTag" | "GFilter" => self
                 .children(index)
                 .is_ok_and(|c| c.iter().all(|&i| self.only_curves(i, seen))),
             _ => false,
