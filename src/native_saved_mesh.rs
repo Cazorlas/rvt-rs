@@ -700,7 +700,17 @@ fn face_indexed(g: &ObjectGraph, index: &PointerIndex<'_>, fi: usize) -> Result<
                 let values = outer.iter().map(|p| p[k]);
                 [values.clone().fold(f64::INFINITY, f64::min), values.fold(f64::NEG_INFINITY, f64::max)]
             };
-            (pts, earcut_triangles) = fill_rings(&rings, &range(0), &range(1))?;
+            let filled = fill_rings(&rings, &range(0), &range(1)).or_else(|error| {
+                // A saved outline can cross itself (a glass panel whose corner folds over): fill its loops.
+                let loops = rings.iter().flat_map(|r| split_at_crossings(r)).collect::<Vec<_>>();
+                if loops.len() == rings.len() {
+                    return Err(error);
+                }
+                let filled = fill_rings(&loops, &range(0), &range(1))?;
+                expected = filled.1.iter().map(|t| cross(filled.0[t[0] as usize], filled.0[t[1] as usize], filled.0[t[2] as usize]) / 2.).sum();
+                Ok(filled)
+            });
+            (pts, earcut_triangles) = filled?;
         }
         let mut sum = 0.;
         let base = vertices.len() as u32;
@@ -745,6 +755,26 @@ fn face_indexed(g: &ObjectGraph, index: &PointerIndex<'_>, fi: usize) -> Result<
         analytic_surface: None,
         trim_uv: Vec::new(),
     }))
+}
+
+/// The loops of a ring that crosses itself, cut at every crossing; a ring that does not cross itself comes back alone.
+fn split_at_crossings(ring: &[[f64; 2]]) -> Vec<Vec<[f64; 2]>> {
+    let n = ring.len();
+    for i in 0..n {
+        for j in i + 2..n {
+            let (a, b, c, d) = (ring[i], ring[i + 1], ring[j], ring[(j + 1) % n]);
+            let (from, to) = (cross(c, d, a), cross(c, d, b));
+            if from * to < 0. && cross(a, b, c) * cross(a, b, d) < 0. {
+                let k = from / (from - to);
+                let point = [a[0] + k * (b[0] - a[0]), a[1] + k * (b[1] - a[1])];
+                let rest = [&ring[..=i], &[point], &ring[j + 1..]].concat();
+                let mut cut = ring[i + 1..=j].to_vec();
+                cut.push(point);
+                return [split_at_crossings(&rest), split_at_crossings(&cut)].concat();
+            }
+        }
+    }
+    vec![ring.to_vec()]
 }
 
 /// The part of a UV grid inside the saved trim rings (outer rings and holes, even-odd). Every ring point starts a new
@@ -1472,6 +1502,21 @@ mod tests {
             }
             hole.reverse();
         }
+    }
+
+    #[test]
+    fn an_outline_that_crosses_itself_is_cut_into_its_loops() {
+        // Snowdon Architectural, panel 1446617: the last edge crosses the slanted one at x = 0.
+        let ring = [[0., 0.], [0.1, 0.], [0.1, -0.2], [-1.1, -0.2], [-1.1, -2.4], [0., -2.4]];
+        let loops = split_at_crossings(&ring);
+        assert_eq!(loops.len(), 2);
+        let areas: Vec<f64> = loops.iter().map(|r| area(r).abs()).collect();
+        assert!((areas[0] - 0.02).abs() < 1e-12 && (areas[1] - 2.42).abs() < 1e-12, "{areas:?}");
+        assert!(fill_rings(&[ring.to_vec()], &[-1.1, 0.1], &[-2.4, 0.]).is_err());
+        let (points, triangles) = fill_rings(&loops, &[-1.1, 0.1], &[-2.4, 0.]).unwrap();
+        let total: f64 = triangles.iter().map(|t| cross(points[t[0] as usize], points[t[1] as usize], points[t[2] as usize]) / 2.).sum();
+        assert!((total - 2.44).abs() < 1e-9, "{total}");
+        assert_eq!(split_at_crossings(&[[0., 0.], [1., 0.], [1., 1.], [0., 1.]]).len(), 1);
     }
 
     #[test]

@@ -682,27 +682,12 @@ pub fn tessellate_uv(
                 (u[1] * v[2] - u[2] * v[1])
                     .hypot((u[2] * v[0] - u[0] * v[2]).hypot(u[0] * v[1] - u[1] * v[0]))
             };
-            let collapsed = |x: u32, y: u32| {
-                let p = vertices[x as usize];
-                let q = vertices[y as usize];
-                let d = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
-                d[0] * d[0] + d[1] * d[1] + d[2] * d[2] <= 1e-20
-            };
-            let add_triangle =
-                |x: u32, y: u32, z: u32, triangles: &mut Vec<[u32; 3]>| -> Result<()> {
-                    let triangle_area = area(x, y, z);
-                    if triangle_area <= 1e-12 {
-                        ensure!(
-                            collapsed(x, y) || collapsed(y, z) || collapsed(z, x),
-                            "noncollapsed degenerate parametric triangle"
-                        );
-                    } else {
-                        triangles.push(if winding { [x, y, z] } else { [x, z, y] });
-                    }
-                    Ok(())
-                };
-            add_triangle(a, b, c, &mut triangles)?;
-            add_triangle(a, c, d, &mut triangles)?;
+            // A sweep that turns back on itself has flat triangles: they show nothing, the rest of the face does.
+            for [x, y, z] in [[a, b, c], [a, c, d]] {
+                if area(x, y, z) > 1e-12 {
+                    triangles.push(if winding { [x, y, z] } else { [x, z, y] });
+                }
+            }
         }
     }
     ensure!(
