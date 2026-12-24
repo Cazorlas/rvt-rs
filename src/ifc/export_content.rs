@@ -133,6 +133,20 @@ pub const PIECES_IN_BODY_CLASSES: &[&str] = &["Ceiling"];
 
 /// Value of the `ThicknessSource` property on a record-backed plate.
 pub const RECORD_BBOX_THICKNESS_SOURCE: &str = "partition_element_record_bbox_z_extent";
+/// Value of `ThicknessSource` on a plate whose type's layers were read.
+pub const SLAB_TYPE_THICKNESS_SOURCE: &str = "slab_type_compound_structure";
+
+/// The type thickness [`crate::partition_schema_mvp::SLAB_TYPE_THICKNESS_FIELD`] records.
+fn slab_type_thickness(fields: &[(String, InstanceField)]) -> Option<f64> {
+    fields.iter().find_map(|(name, value)| match value {
+        InstanceField::Float { value, .. }
+            if name == crate::partition_schema_mvp::SLAB_TYPE_THICKNESS_FIELD =>
+        {
+            Some(*value)
+        }
+        _ => None,
+    })
+}
 
 /// Property carrying a recovered room number (#90, RE-29).
 ///
@@ -3971,18 +3985,24 @@ fn element_record_geometry_from_decoded(decoded: &DecodedElement) -> Option<Reco
     // above: the sketch boundary when the element's
     // `OST_SketchLines` records close one (#31, RE-25), the box
     // rectangle when they do not.
+    // A sloped slab's box is taller than the slab: its type's layers, where
+    // they are read, give the thickness Revit shows.
     if SLAB_THICKNESS_CLASSES.contains(&class) {
+        let (thickness, source) = slab_type_thickness(&decoded.fields)
+            .map_or((height, RECORD_BBOX_THICKNESS_SOURCE), |feet| {
+                (feet, SLAB_TYPE_THICKNESS_SOURCE)
+            });
         properties.push(Property {
             name: "ThicknessResolved".into(),
             value: PropertyValue::Boolean(true),
         });
         properties.push(Property {
             name: "Thickness".into(),
-            value: PropertyValue::LengthFeet(height),
+            value: PropertyValue::LengthFeet(thickness),
         });
         properties.push(Property {
             name: "ThicknessSource".into(),
-            value: PropertyValue::Text(RECORD_BBOX_THICKNESS_SOURCE.into()),
+            value: PropertyValue::Text(source.into()),
         });
     }
     let record_body = Extrusion {

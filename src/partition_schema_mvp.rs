@@ -3376,6 +3376,9 @@ pub fn wall_layer_ends_from_fields(fields: &[(String, InstanceField)]) -> Option
 /// Field holding a floor's, roof's or ceiling's layers, top first, in the
 /// form of [`WALL_LAYERS_FIELD`] (RE-57).
 pub const SLAB_LAYERS_FIELD: &str = "m_slab_layers";
+/// Field holding a floor's, roof's or ceiling's type thickness, its layers
+/// summed, feet.
+pub const SLAB_TYPE_THICKNESS_FIELD: &str = "m_slab_type_thickness";
 
 /// The layers of a [`WALL_LAYERS_FIELD`] or [`SLAB_LAYERS_FIELD`] value.
 /// The layers [`WALL_LAYERS_FIELD`] records on a wall with no
@@ -7967,6 +7970,17 @@ fn attach_slab_layers(
             _ => None,
         });
         let total: f64 = type_layers.iter().map(|layer| layer.width_feet).sum();
+        // The type's thickness holds for a sloped slab too, whose record box
+        // is taller than its layers.
+        if total.is_finite() && total > 0.0 {
+            element.fields.push((
+                SLAB_TYPE_THICKNESS_FIELD.into(),
+                InstanceField::Float {
+                    value: total,
+                    size: 8,
+                },
+            ));
+        }
         if !height.is_some_and(|h| (h - total).abs() <= SLAB_LAYER_HEIGHT_TOLERANCE_FEET) {
             continue;
         }
