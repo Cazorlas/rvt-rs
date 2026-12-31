@@ -105,10 +105,20 @@ fn reconcile_increment_rows(
     // unrelated stream revision counters are not routing equivalence evidence.
     let increments = decode_increment_rows(global)?;
     let local_increments = decode_increment_rows(local)?;
-    ensure!(
-        increments == local_increments,
-        "global/local increment routing tables differ"
-    );
+    if increments != local_increments {
+        let first = increments
+            .iter()
+            .zip(&local_increments)
+            .position(|(a, b)| a != b)
+            .unwrap_or(increments.len().min(local_increments.len()));
+        anyhow::bail!(
+            "global/local increment routing tables differ at row {first} of {}/{}: {:?} against {:?}",
+            increments.len(),
+            local_increments.len(),
+            increments.get(first),
+            local_increments.get(first)
+        );
+    }
     Ok(increments)
 }
 
@@ -299,7 +309,7 @@ pub fn creation_episodes(history: &[u8], registry: &Registry) -> Result<Vec<Stri
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectIndex {
     pub identities: BTreeMap<u64, Identity>,
-    pub graveyard_rows: Vec<serde_json::Value>,
+    pub graveyard_count: usize,
     pub row_stride: usize,
     pub source_fields: serde_json::Value,
 }
@@ -476,7 +486,9 @@ pub fn parse(index: &[u8], registry: &Registry, episodes: &[String]) -> Result<P
         Ok(u32::from_le_bytes(b.try_into()?))
     };
     let grave_count = read_u32(&mut pos)? as usize;
-    ensure!(grave_count <= 1_000_000, "graveyard count budget");
+    // Every row takes bytes, so a wrong count stops at the end of the data. Only the count is kept: a central model that was
+    // worked on for years has more deleted ids than living elements.
+    ensure!(grave_count <= index.len(), "graveyard count exceeds the data");
     let field = &table.fields[1];
     ensure!(
         field.name == "m_graveyardRecs"
@@ -484,12 +496,8 @@ pub fn parse(index: &[u8], registry: &Registry, episodes: &[String]) -> Result<P
             && field.references.len() == 1,
         "unsupported graveyard schema"
     );
-    let mut graveyard_rows = Vec::new();
     for _ in 0..grave_count {
-        let decoded =
-            native_parameters::decode_object_fields(index, registry, pos, field.references[0].tag)?;
-        pos = decoded.end;
-        graveyard_rows.push(decoded.fields);
+        pos = native_parameters::decode_object_fields(index, registry, pos, field.references[0].tag)?.end;
     }
     ensure!(
         table.fields[2].name == "m_pSource" && table.fields[2].raw_descriptor == 0x20e,
@@ -539,7 +547,7 @@ pub fn parse(index: &[u8], registry: &Registry, episodes: &[String]) -> Result<P
     );
     Ok(ProjectIndex {
         identities: result,
-        graveyard_rows,
+        graveyard_count: grave_count,
         row_stride: stride,
         source_fields: source.fields,
     })

@@ -416,7 +416,7 @@ fn extract_records(
         revit_version: version,
         schema_sha256: registry.source_sha256.clone(),
         indexed_elements: index.identities.len(),
-        graveyard_records: index.graveyard_rows.len(),
+        graveyard_records: index.graveyard_count,
         selected_indexed_elements: selected.len(),
         serialized_values_not_evaluated: true,
         requested_ids_absent_from_index: options
