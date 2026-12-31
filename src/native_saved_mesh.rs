@@ -1330,6 +1330,9 @@ pub fn graphics_with_resolver_at_detail<'a>(
                     .context("geometry faces")?
                 {
                     let fi = index.resolve(oi, ptr)?.context("null geometry face")?;
+                    if !in_result(&g.objects[fi].fields) {
+                        continue;
+                    }
                     match face_indexed(g, index, fi)? {
                         Some(m) => {
                             let normals = if m.normals.len() == m.vertices.len() {
@@ -1400,6 +1403,12 @@ pub fn graphics_with_resolver_at_detail<'a>(
     }
     out
 }
+/// A solid cut by its neighbours keeps the faces it had before the cut beside the ones it has now; only the latter carry
+/// this flag (Snowdon Facades: the seven columns cut by their walls, drawn with 2.1 times Revit's area).
+fn in_result(face: &Value) -> bool {
+    face["m_GInfo"]["m_flags"].as_u64().is_none_or(|flags| flags & 0x80000 != 0)
+}
+
 /// The triangles of a saved polymesh, each with its own three corners. The number in the class name
 /// (FacetedTopology0, 8, 45, ...) only says which extra arrays are saved (UVs, edge flags, a common normal).
 /// `m_normalsFlag` is Revit's DistributionOfNormals: 0 at each point, 1 one for the face, 2 on each facet.
@@ -1597,5 +1606,13 @@ mod tests {
         assert!(!within(&l_shape, &square([0., 7.], [0., 0.4])));
         let (_, _, total) = filled(&[square([0., 4.], [0., 4.]), square([0., 1.], [0., 1.])], &[0., 4.], &[0., 4.]);
         assert!((total - 15.).abs() < 1e-9, "{total}");
+    }
+
+    #[test]
+    fn faces_from_before_a_cut_are_not_part_of_the_solid() {
+        // Column 844360: face 17 as modelled, face 858 after the wall cut it.
+        let face = |flags: u64| serde_json::json!({ "m_GInfo": { "m_flags": flags } });
+        assert!(!in_result(&face(0x8204)));
+        assert!(in_result(&face(0x88204)) && in_result(&face(0x88004)) && in_result(&serde_json::json!({})));
     }
 }
