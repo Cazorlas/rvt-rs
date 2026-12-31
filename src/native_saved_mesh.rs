@@ -521,7 +521,11 @@ fn ring_impl(
     let mut output = None;
     // An edge shorter than the short-curve tolerance is not saved: only when the edges do not meet, its two neighbours
     // keep their own ends.
-    for (reverse, bridge) in [(false, false), (true, false), (false, true), (true, true)] {
+    // Last, on a plane: the two halves of an insulated elbow that reaches its own turning axis meet in an axis line that
+    // is saved with neither (Golden Nugget 3266050), so the loop is closed by that line.
+    for (reverse, bridge, axis) in
+        [(false, false, false), (true, false, false), (false, true, false), (true, true, false), (false, true, refine_plane), (true, true, refine_plane)]
+    {
         let mut out = segments[0].clone();
         if reverse {
             out.reverse()
@@ -549,7 +553,7 @@ fn ring_impl(
         }
         let closing = gap(out[0], out[out.len() - 1]);
         let same = closing < crate::native_parametric_mesh::VERTEX_TOLERANCE;
-        if valid && (same || bridge && closing < crate::native_parametric_mesh::SHORT_CURVE_TOLERANCE) {
+        if valid && (same || axis || bridge && closing < crate::native_parametric_mesh::SHORT_CURVE_TOLERANCE) {
             if same {
                 out.pop();
             }
