@@ -417,13 +417,32 @@ fn inside(p: [f64; 2], r: &[[f64; 2]]) -> bool {
     }
     hit
 }
+/// Ring `r` lies inside ring `s`. The first corner alone cannot tell: rings that only touch, or a notch in a corner,
+/// have it on the other ring's edge, so a point between the edges of `r` is asked.
+fn within(r: &[[f64; 2]], s: &[[f64; 2]]) -> bool {
+    if area(r).abs() >= area(s).abs() {
+        return false;
+    }
+    let mut us: Vec<f64> = r.iter().map(|p| p[0]).collect();
+    us.sort_by(f64::total_cmp);
+    let Some(gap) = us.windows(2).max_by(|a, b| (a[1] - a[0]).total_cmp(&(b[1] - b[0]))) else { return false };
+    let u = (gap[0] + gap[1]) / 2.;
+    let mut vs: Vec<f64> = (0..r.len())
+        .map(|i| (r[i], r[(i + 1) % r.len()]))
+        .filter(|(a, b)| (a[0] < u) != (b[0] < u))
+        .map(|(a, b)| a[1] + (u - a[0]) / (b[0] - a[0]) * (b[1] - a[1]))
+        .collect();
+    vs.sort_by(f64::total_cmp);
+    vs.len() >= 2 && inside([u, (vs[0] + vs[1]) / 2.], s)
+}
 fn ring(
     g: &ObjectGraph,
     index: &PointerIndex<'_>,
     face: usize,
     li: usize,
+    radius: f64,
 ) -> Result<Vec<[f64; 2]>> {
-    let out = ring_impl(g, index, face, li, false)?;
+    let out = ring_impl(g, index, face, li, false, radius)?;
     ensure!(!out.is_empty(), "degenerate boundary");
     Ok(out)
 }
@@ -433,7 +452,10 @@ fn ring_impl(
     face: usize,
     li: usize,
     refine_plane: bool,
+    // Feet for one unit of u: 1 on a plane, the radius on a cylinder, whose u is an angle.
+    u_scale: f64,
 ) -> Result<Vec<[f64; 2]>> {
+    let gap = |a: [f64; 2], b: [f64; 2]| gap([a[0] * u_scale, a[1]], [b[0] * u_scale, b[1]]);
     let l = &g.objects[li];
     ensure!(
         ["EdgeLoop", "EdgeLoopWithChainEnvelopes"].contains(&l.class_name.as_str()),
@@ -497,7 +519,9 @@ fn ring_impl(
         "empty boundary edge"
     );
     let mut output = None;
-    for reverse in [false, true] {
+    // An edge shorter than the short-curve tolerance is not saved: only when the edges do not meet, its two neighbours
+    // keep their own ends.
+    for (reverse, bridge) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut out = segments[0].clone();
         if reverse {
             out.reverse()
@@ -506,17 +530,29 @@ fn ring_impl(
         for s in &segments[1..] {
             let last = *out.last().unwrap();
             let end = s[s.len() - 1];
-            match crate::native_parametric_mesh::joining_end(gap(last, s[0]), gap(last, end)) {
-                Some(false) => out.extend_from_slice(&s[1..]),
-                Some(true) => out.extend(s.iter().rev().skip(1).copied()),
+            use crate::native_parametric_mesh::{SHORT_CURVE_TOLERANCE, VERTEX_TOLERANCE};
+            let (first, second) = (gap(last, s[0]), gap(last, end));
+            let missing = bridge && first.min(second) >= VERTEX_TOLERANCE && first.min(second) < SHORT_CURVE_TOLERANCE;
+            let (joined, skip) = if missing {
+                (Some(second < first), 0)
+            } else {
+                (crate::native_parametric_mesh::joining_end(first, second), 1)
+            };
+            match joined {
+                Some(false) => out.extend_from_slice(&s[skip..]),
+                Some(true) => out.extend(s.iter().rev().skip(skip).copied()),
                 None => {
                     valid = false;
                     break;
                 }
             }
         }
-        if valid && gap(out[0], out[out.len() - 1]) < crate::native_parametric_mesh::VERTEX_TOLERANCE {
-            out.pop();
+        let closing = gap(out[0], out[out.len() - 1]);
+        let same = closing < crate::native_parametric_mesh::VERTEX_TOLERANCE;
+        if valid && (same || bridge && closing < crate::native_parametric_mesh::SHORT_CURVE_TOLERANCE) {
+            if same {
+                out.pop();
+            }
             output = Some(out);
             break;
         }
@@ -608,7 +644,7 @@ fn face_indexed(g: &ObjectGraph, index: &PointerIndex<'_>, fi: usize) -> Result<
     let mut seen = BTreeSet::new();
     loop {
         ensure!(seen.insert(li), "loop-list cycle");
-        let ring = ring_impl(g, index, fi, li, true)?;
+        let ring = ring_impl(g, index, fi, li, true, 1.)?;
         if !ring.is_empty() {
             loops.push(ring);
         }
@@ -628,7 +664,7 @@ fn face_indexed(g: &ObjectGraph, index: &PointerIndex<'_>, fi: usize) -> Result<
             loops
                 .iter()
                 .enumerate()
-                .filter(|(j, s)| *j != i && inside(r[0], s))
+                .filter(|(j, s)| *j != i && within(r, s))
                 .count()
         })
         .collect();
@@ -652,7 +688,7 @@ fn face_indexed(g: &ObjectGraph, index: &PointerIndex<'_>, fi: usize) -> Result<
         add_boundary_edges(0, pts.len());
         let mut expected = area(outer).abs();
         for (j, h) in loops.iter().enumerate() {
-            if depths[j] == depths[i] + 1 && inside(h[0], outer) {
+            if depths[j] == depths[i] + 1 && within(h, outer) {
                 holes.push(pts.len() as u32);
                 let start = pts.len();
                 pts.extend_from_slice(h);
@@ -695,7 +731,7 @@ fn face_indexed(g: &ObjectGraph, index: &PointerIndex<'_>, fi: usize) -> Result<
             || (ear_area(&earcut_triangles) - expected).abs() > 1e-7 * expected.max(1.)
         {
             let mut rings = vec![outer.clone()];
-            rings.extend((0..loops.len()).filter(|j| depths[*j] == depths[i] + 1 && inside(loops[*j][0], outer)).map(|j| loops[j].clone()));
+            rings.extend((0..loops.len()).filter(|j| depths[*j] == depths[i] + 1 && within(&loops[*j], outer)).map(|j| loops[j].clone()));
             let range = |k: usize| {
                 let values = outer.iter().map(|p| p[k]);
                 [values.clone().fold(f64::INFINITY, f64::min), values.fold(f64::NEG_INFINITY, f64::max)]
@@ -794,7 +830,7 @@ pub(crate) fn fill_rings(rings: &[Vec<[f64; 2]>], us: &[f64], vs: &[f64]) -> Res
         .iter()
         .enumerate()
         .map(|(i, r)| {
-            let depth = rings.iter().enumerate().filter(|(j, s)| *j != i && inside(r[0], s)).count();
+            let depth = rings.iter().enumerate().filter(|(j, s)| *j != i && within(r, s)).count();
             if depth % 2 == 0 { area(r).abs() } else { -area(r).abs() }
         })
         .sum();
@@ -974,7 +1010,7 @@ fn cylinder_face_indexed(
     let mut rings = Vec::new();
     while let Some(loop_index) = next {
         ensure!(seen.insert(loop_index), "loop-list cycle");
-        rings.push(ring(g, index, fi, loop_index)?);
+        rings.push(ring(g, index, fi, loop_index, radius)?);
         next = index.resolve(loop_index, &g.objects[loop_index].fields["m_nextLoop"])?;
     }
     let trim_uv = rings.concat();
@@ -1090,11 +1126,9 @@ fn cylinder_face_indexed(
         (perimeter - expected_perimeter).abs() <= tol * expected_perimeter.max(1.),
         "incomplete or self-intersecting cylinder trim"
     );
+    // Both ends of a side may be off by the tolerance that put them there.
     ensure!(
-        (covered[0] - (trim_max[0] - trim_min[0])).abs() <= tol
-            && (covered[1] - (trim_max[1] - trim_min[1])).abs() <= tol
-            && (covered[2] - (trim_max[0] - trim_min[0])).abs() <= tol
-            && (covered[3] - (trim_max[1] - trim_min[1])).abs() <= tol,
+        (0..4).all(|side| (covered[side] - (trim_max[side % 2] - trim_min[side % 2])).abs() <= 2. * tol),
         "incomplete cylinder trim perimeter"
     );
     // Keep a full-turn trim from collapsing to coincident seam vertices when a
@@ -1331,74 +1365,11 @@ pub fn graphics_with_resolver_at_detail<'a>(
                     .context("faceted topology")?;
                 let topology = &g.objects[ti];
                 ensure!(
-                    topology.class_name == "FacetedTopology0",
-                    "unsupported faceted topology"
+                    topology.class_name.starts_with("FacetedTopology"),
+                    "unsupported faceted topology {}",
+                    topology.class_name
                 );
-                let f = &topology.fields;
-                let vertices = f["m_pointsArr"]
-                    .as_array()
-                    .context("mesh points")?
-                    .iter()
-                    .map(point::<3>)
-                    .collect::<Result<Vec<_>>>()?;
-                let normals = f["m_normalsArr"]
-                    .as_array()
-                    .context("mesh normals")?
-                    .iter()
-                    .map(point::<3>)
-                    .collect::<Result<Vec<_>>>()?;
-                ensure!(
-                    f["m_normalsFlag"].as_u64() == Some(0),
-                    "unsupported normal binding"
-                );
-                let triangles = f["m_facetsArr"]
-                    .as_array()
-                    .context("mesh facets")?
-                    .iter()
-                    .map(|v| -> Result<[u32; 3]> {
-                        let a = v.as_array().context("facet array")?;
-                        ensure!(a.len() == 3, "nontriangle facet");
-                        let mut t = [0; 3];
-                        for i in 0..3 {
-                            t[i] = u32::try_from(a[i].as_u64().context("facet index")?)?;
-                            ensure!((t[i] as usize) < vertices.len(), "facet index bounds")
-                        }
-                        Ok(t)
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                ensure!(
-                    normals.is_empty() || normals.len() == triangles.len(),
-                    "unsupported normal cardinality"
-                );
-                let facet_normals = !normals.is_empty();
-
-                let mut expanded_vertices = Vec::new();
-                let mut expanded_normals = Vec::new();
-                let mut expanded_triangles = Vec::new();
-                for (i, t) in triangles.iter().enumerate() {
-                    let base = expanded_vertices.len() as u32;
-                    let normal = if facet_normals {
-                        normals[i]
-                    } else {
-                        let a = vertices[t[0] as usize];
-                        let b = vertices[t[1] as usize];
-                        let c = vertices[t[2] as usize];
-                        let u: [f64; 3] = std::array::from_fn(|k| b[k] - a[k]);
-                        let v: [f64; 3] = std::array::from_fn(|k| c[k] - a[k]);
-                        [
-                            u[1] * v[2] - u[2] * v[1],
-                            u[2] * v[0] - u[0] * v[2],
-                            u[0] * v[1] - u[1] * v[0],
-                        ]
-                    };
-                    for idx in t {
-                        expanded_vertices.push(vertices[*idx as usize]);
-                        expanded_normals.push(normal);
-                    }
-                    expanded_triangles.push([base, base + 1, base + 2]);
-                }
-                let (vertices, normals, triangles) =
-                    (expanded_vertices, expanded_normals, expanded_triangles);
+                let (vertices, normals, triangles) = facets(&topology.fields)?;
                 decoded.push(Primitive {
                     source_owner_id: selected.source_owner_id,
                     object_index: oi,
@@ -1428,6 +1399,62 @@ pub fn graphics_with_resolver_at_detail<'a>(
         }
     }
     out
+}
+/// The triangles of a saved polymesh, each with its own three corners. The number in the class name
+/// (FacetedTopology0, 8, 45, ...) only says which extra arrays are saved (UVs, edge flags, a common normal).
+/// `m_normalsFlag` is Revit's DistributionOfNormals: 0 at each point, 1 one for the face, 2 on each facet.
+/// Flag 0 is also saved with one normal per facet or none.
+fn facets(f: &Value) -> Result<(Vec<[f64; 3]>, Vec<[f64; 3]>, Vec<[u32; 3]>)> {
+    let list = |name: &str| -> Result<Vec<[f64; 3]>> {
+        f[name].as_array().with_context(|| format!("mesh {name}"))?.iter().map(point::<3>).collect()
+    };
+    let points = list("m_pointsArr")?;
+    let saved = list("m_normalsArr")?;
+    let flag = f["m_normalsFlag"].as_u64().context("mesh normal binding")?;
+    let common = if flag == 1 && saved.is_empty() { Some(point::<3>(&f["m_commonNormal"])?) } else { saved.first().copied() };
+    let mut corners = Vec::new();
+    let mut normals = Vec::new();
+    let mut triangles = Vec::new();
+    let facets = f["m_facetsArr"].as_array().context("mesh facets")?;
+    ensure!(
+        match flag {
+            0 => saved.is_empty() || saved.len() == points.len() || saved.len() == facets.len(),
+            1 => saved.len() <= 1,
+            2 => saved.len() == facets.len(),
+            _ => false,
+        },
+        "unsupported normal binding {flag} with {} normals", saved.len()
+    );
+    for (i, v) in facets.iter().enumerate() {
+        let a = v.as_array().context("facet array")?;
+        ensure!(a.len() == 3, "nontriangle facet");
+        let mut t = [0usize; 3];
+        for k in 0..3 {
+            t[k] = usize::try_from(a[k].as_u64().context("facet index")?)?;
+            ensure!(t[k] < points.len(), "facet index bounds")
+        }
+        let [a, b, c] = t.map(|k| points[k]);
+        let u: [f64; 3] = std::array::from_fn(|k| b[k] - a[k]);
+        let v: [f64; 3] = std::array::from_fn(|k| c[k] - a[k]);
+        let flat = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+        let usable = |n: [f64; 3]| n.iter().map(|x| x * x).sum::<f64>().sqrt() > 1e-12;
+        let of_corner = |k: usize| match flag {
+            _ if saved.is_empty() && flag != 1 => flat,
+            0 if saved.len() == points.len() => saved[t[k]],
+            1 => common.unwrap_or(flat),
+            _ => saved[i],
+        };
+        let own: [[f64; 3]; 3] = std::array::from_fn(|k| if usable(of_corner(k)) { of_corner(k) } else { flat });
+        // A facet without area and without a normal draws nothing.
+        if !own.iter().all(|n| usable(*n)) {
+            continue;
+        }
+        let base = corners.len() as u32;
+        corners.extend([a, b, c]);
+        normals.extend(own);
+        triangles.push([base, base + 1, base + 2]);
+    }
+    Ok((corners, normals, triangles))
 }
 fn transform(p: &mut Primitive, m: [[f64; 4]; 4]) -> Result<()> {
     let a = [m[0][0], m[1][0], m[2][0]];
@@ -1536,5 +1563,39 @@ mod tests {
         let a = vec![[0., 0.], [4., 0.], [4., 4.], [0., 4.]];
         let b = vec![[2., 1.], [6., 1.], [6., 3.], [2., 3.]];
         assert!(fill_rings(&[a, b], &[0., 6.], &[0., 4.]).is_err());
+    }
+
+    #[test]
+    fn a_polymesh_takes_its_normals_from_points_facets_or_the_face() {
+        let points = serde_json::json!([[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.], [0., 0., 0.]]);
+        let mesh = |flag: u64, normals: serde_json::Value| serde_json::json!({
+            "m_pointsArr": points, "m_facetsArr": [[0, 1, 2], [0, 2, 3]], "m_normalsArr": normals,
+            "m_normalsFlag": flag, "m_commonNormal": [0., 0., 1.],
+        });
+        // FacetedTopology45, the keystones of Snowdon Facades: one normal for each point.
+        let (corners, normals, triangles) = facets(&mesh(0, serde_json::json!(
+            [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [-1., 0., 0.], [0., 0., 1.]]))).unwrap();
+        assert_eq!(corners.len(), 6);
+        assert_eq!(triangles, vec![[0, 1, 2], [3, 4, 5]]);
+        assert_eq!(normals[1], [0., 1., 0.]);
+        assert_eq!(normals[5], [-1., 0., 0.]);
+        // FacetedTopology8, the trees: one for each facet.
+        let (_, normals, _) = facets(&mesh(2, serde_json::json!([[0., 0., 1.], [0., 1., 0.]]))).unwrap();
+        assert_eq!(normals[3], [0., 1., 0.]);
+        assert_eq!(facets(&mesh(1, serde_json::json!([]))).unwrap().1, vec![[0., 0., 1.]; 6]);
+        assert_eq!(facets(&mesh(0, serde_json::json!([]))).unwrap().1, vec![[0., 0., 1.]; 6]);
+        assert!(facets(&mesh(2, serde_json::json!([[0., 0., 1.]]))).is_err());
+    }
+
+    #[test]
+    fn rings_that_touch_are_not_nested_and_a_corner_notch_is() {
+        let square = |u: [f64; 2], v: [f64; 2]| vec![[u[0], v[0]], [u[1], v[0]], [u[1], v[1]], [u[0], v[1]]];
+        let l_shape = [[0., 0.], [11., 0.], [11., 2.], [7., 2.], [7., 0.5], [1., 0.5], [1., 2.], [0., 2.]];
+        // Golden Nugget 2095986: the second ring fills the notch of the first.
+        assert!(!within(&square([1., 7.], [0.5, 2.]), &l_shape));
+        assert!(within(&square([0., 7.], [0., 0.4]), &l_shape));
+        assert!(!within(&l_shape, &square([0., 7.], [0., 0.4])));
+        let (_, _, total) = filled(&[square([0., 4.], [0., 4.]), square([0., 1.], [0., 1.])], &[0., 4.], &[0., 4.]);
+        assert!((total - 15.).abs() < 1e-9, "{total}");
     }
 }

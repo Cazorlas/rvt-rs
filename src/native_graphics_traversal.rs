@@ -357,6 +357,8 @@ impl<'a> Walker<'a, '_> {
             }
             "GLine" | "GArc" | "GEllipse" | "GCurve" | "GNurbSpline" | "GPolyLine"
             | "GPolyline" | "GPoint" => self.result.excluded_non_surface_branches += 1,
+            // The rendered picture of an RPC tree or person; its lines and mesh are saved beside it.
+            "GImposter" => self.result.excluded_non_surface_branches += 1,
             other => return Err(format!("unsupported reachable graphics class {other}")),
         }
         Ok(())

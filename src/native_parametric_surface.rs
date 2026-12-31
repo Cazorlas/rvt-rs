@@ -565,7 +565,13 @@ impl ParametricSurface {
             return Ok(mul(n, if *orient { 1. / len(n) } else { -1. / len(n) }));
         }
         if let Self::HermiteSurf { us, vs, nodes, orient, .. } = self {
-            let n = cross(bicubic(us, vs, nodes, u, v, [1, 0]), bicubic(us, vs, nodes, u, v, [0, 1]));
+            let at = |u: f64, v: f64| cross(bicubic(us, vs, nodes, u, v, [1, 0]), bicubic(us, vs, nodes, u, v, [0, 1]));
+            let mut n = at(u, v);
+            if len(n) <= 1e-12 {
+                // At a side that is a point, the direction next to it.
+                let inward = |t: f64, k: usize| t + ((e[0][k] + e[1][k]) / 2. - t) * 1e-3;
+                n = at(inward(u, 0), inward(v, 1));
+            }
             let l = len(n);
             ensure!(l.is_finite() && l > 1e-12, "surface normal is singular");
             return Ok(mul(n, if *orient { 1. / l } else { -1. / l }));

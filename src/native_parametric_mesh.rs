@@ -170,7 +170,7 @@ fn trim_segments(g: &ObjectGraph, index: &PointerIndex<'_>, fi: usize, li: usize
         for p in segment {
             for k in 0..2 {
                 ensure!(
-                    p[k] >= env[0][k] - 1e-7 && p[k] <= env[1][k] + 1e-7,
+                    p[k] >= env[0][k] - VERTEX_TOLERANCE && p[k] <= env[1][k] + VERTEX_TOLERANCE,
                     "trim outside surface envelope"
                 );
                 p[k] = p[k].clamp(env[0][k], env[1][k]);
@@ -182,6 +182,9 @@ fn trim_segments(g: &ObjectGraph, index: &PointerIndex<'_>, fi: usize, li: usize
 
 /// Revit's `Application.VertexTolerance` in feet: two points closer than this are one vertex.
 pub(crate) const VERTEX_TOLERANCE: f64 = 0.0005233832795;
+
+/// Revit's `Application.ShortCurveTolerance` in feet (1/32 inch and a little): no shorter edge exists.
+pub(crate) const SHORT_CURVE_TOLERANCE: f64 = 0.00256026455729167;
 
 /// Which end of the next edge continues a loop, from the distances to its first and last point: false = first, true =
 /// last. An exact meeting wins; saved edges cut by another face can miss each other by less than the vertex tolerance.
@@ -207,9 +210,12 @@ fn trim_ring(segments: &[Vec<[f64; 2]>], surface: &ParametricSurface) -> Result<
             let last = *out.last().context("empty trim polygon")?;
             let p = surface.evaluate(last[0], last[1])?;
             let (a, b) = (seg[0], seg[seg.len() - 1]);
+            // At a pole or a seam two edges meet in one point of the surface with two UV points: both are corners of the
+            // trim, only the same UV point is written once.
+            let from = |end: [f64; 2]| usize::from((end[0] - last[0]).hypot(end[1] - last[1]) < 0.01);
             match joining_end(distance(p, surface.evaluate(a[0], a[1])?), distance(p, surface.evaluate(b[0], b[1])?)) {
-                Some(false) => out.extend(seg.iter().skip(1).copied()),
-                Some(true) => out.extend(seg.iter().rev().skip(1).copied()),
+                Some(false) => out.extend(seg.iter().skip(from(a)).copied()),
+                Some(true) => out.extend(seg.iter().rev().skip(from(b)).copied()),
                 None => {
                     valid = false;
                     break;
@@ -221,6 +227,39 @@ fn trim_ring(segments: &[Vec<[f64; 2]>], surface: &ParametricSurface) -> Result<
         }
     }
     anyhow::bail!("disconnected parametric trim polygon")
+}
+
+/// Every side of the trim's rectangle is covered once from end to end, or is a single point of the surface.
+fn covers_rectangle(sides: &mut [Vec<[f64; 2]>; 4], min: [f64; 2], max: [f64; 2], surface: &ParametricSurface) -> Result<()> {
+    for (side, intervals) in sides.iter_mut().enumerate() {
+        let axis = if side % 2 == 0 { 0 } else { 1 };
+        if intervals.is_empty() {
+            // A revolution's horizontal UV edge can collapse to a pole. The
+            // half-turn distance is exactly twice the profile's radial norm.
+            // So can a ruled surface's side that is a point.
+            ensure!(axis == 0, "missing rectangular trim side");
+            let v = if side == 0 { min[1] } else { max[1] };
+            let a = surface.evaluate(min[0], v)?;
+            let b = surface.evaluate((min[0] + max[0]) * 0.5, v)?;
+            let c = surface.evaluate(max[0], v)?;
+            ensure!(
+                distance(a, b) < 1e-9 && distance(a, c) < 1e-9,
+                "missing noncollapsed trim side"
+            );
+            continue;
+        }
+        intervals.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        let mut end = min[axis];
+        for p in intervals {
+            ensure!(
+                (p[0] - end).abs() < 1e-7,
+                "overlapping or incomplete trim perimeter"
+            );
+            end = p[1];
+        }
+        ensure!((end - max[axis]).abs() < 1e-7, "incomplete trim perimeter");
+    }
+    Ok(())
 }
 
 pub(crate) fn face_grid(g: &ObjectGraph, index: &PointerIndex<'_>, fi: usize) -> Result<FaceGrid> {
@@ -310,40 +349,15 @@ pub(crate) fn face_grid(g: &ObjectGraph, index: &PointerIndex<'_>, fi: usize) ->
             sides[side].push([a[axis].min(b[axis]), a[axis].max(b[axis])]);
         }
     }
+    // Sides that do not cover the rectangle once each (an edge folded back on itself, a cut corner) are a polygon.
+    let whole = if rectangular { covers_rectangle(&mut sides, min, max, &surface) } else { Ok(()) };
     let mut rings = Vec::new();
-    if !rectangular {
-        rings.push(trim_ring(&segments, &surface)?);
+    if !rectangular || whole.is_err() {
+        let ring = trim_ring(&segments, &surface);
+        rings.push(if rectangular { ring.or(whole.map(|()| Vec::new()))? } else { ring? });
         for other in &others {
             rings.push(trim_ring(other, &surface)?);
         }
-    }
-    for (side, intervals) in sides.iter_mut().enumerate().filter(|_| rectangular) {
-        let axis = if side % 2 == 0 { 0 } else { 1 };
-        if intervals.is_empty() {
-            // A revolution's horizontal UV edge can collapse to a pole. The
-            // half-turn distance is exactly twice the profile's radial norm.
-            // So can a ruled surface's side that is a point.
-            ensure!(axis == 0, "missing rectangular trim side");
-            let v = if side == 0 { min[1] } else { max[1] };
-            let a = surface.evaluate(min[0], v)?;
-            let b = surface.evaluate((min[0] + max[0]) * 0.5, v)?;
-            let c = surface.evaluate(max[0], v)?;
-            ensure!(
-                distance(a, b) < 1e-9 && distance(a, c) < 1e-9,
-                "missing noncollapsed trim side"
-            );
-            continue;
-        }
-        intervals.sort_by(|a, b| a[0].total_cmp(&b[0]));
-        let mut end = min[axis];
-        for p in intervals {
-            ensure!(
-                (p[0] - end).abs() < 1e-7,
-                "overlapping or incomplete trim perimeter"
-            );
-            end = p[1];
-        }
-        ensure!((end - max[axis]).abs() < 1e-7, "incomplete trim perimeter");
     }
     const CHORD: f64 = 0.001;
     let length = |p: [f64; 3]| p.iter().map(|x| x * x).sum::<f64>().sqrt();
@@ -366,7 +380,10 @@ pub(crate) fn face_grid(g: &ObjectGraph, index: &PointerIndex<'_>, fi: usize) ->
                     .fold(0., f64::max);
                 (angular(radius), 1. / length(*direction))
             }
-            Curve::Hermite { .. } => anyhow::bail!("spline revolution profile unsupported"),
+            Curve::Hermite { nodes, range } => (
+                angular(nodes.iter().map(|n| n.1[0].hypot(n.1[1])).fold(0., f64::max)),
+                (range[1] - range[0]) / Curve::spline_pieces(nodes, *range, CHORD),
+            ),
             Curve::Arc { center, radius, radius_y, .. } => (
                 angular(center[0].hypot(center[1]) + 2. * radius.max(*radius_y)),
                 angular(radius.max(*radius_y)),
@@ -712,5 +729,22 @@ mod tests {
         assert_eq!(joining_end(3., 2e-5), Some(true));
         assert_eq!(joining_end(4e-4, 2e-5), Some(true));
         assert_eq!(joining_end(3., 1e-3), None);
+    }
+
+    #[test]
+    fn a_trim_through_a_pole_keeps_both_of_its_corners() {
+        // Snowdon Facades 810064: a half dome whose side edges u = 0 and u = pi meet in the pole v = -pi/2.
+        use super::{ParametricSurface, trim_ring};
+        use crate::native_parametric_surface::Curve;
+        use std::f64::consts::{FRAC_PI_2, PI};
+        let surface = ParametricSurface::SurfRev {
+            center: [0.; 3], x: [1., 0., 0.], y: [0., 1., 0.], z: [0., 0., 1.], envelope: [[0., -FRAC_PI_2], [PI, 0.]], orient: true,
+            profile: Curve::Arc { center: [0.; 3], x: [1., 0., 0.], y: [0., 0., 1.], radius: 1., radius_y: 1., range: [-FRAC_PI_2, 0.] },
+        };
+        let ring = trim_ring(&[
+            vec![[0., 0.], [0., -FRAC_PI_2]], vec![[PI, -FRAC_PI_2], [PI, 0.]], vec![[PI, 0.], [2., -1.], [0., 0.]],
+        ], &surface).unwrap();
+        assert!(ring.contains(&[0., -FRAC_PI_2]) && ring.contains(&[PI, -FRAC_PI_2]), "{ring:?}");
+        assert_eq!(ring.iter().filter(|p| **p == [PI, 0.]).count(), 1);
     }
 }
