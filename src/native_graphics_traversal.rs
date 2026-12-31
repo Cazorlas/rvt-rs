@@ -14,6 +14,8 @@ const IDENTITY: GraphicsTransform = [
     [0., 0., 1., 0.],
     [0., 0., 0., 1.],
 ];
+/// GInfo flag of a node that is drawn.
+const DRAWN: u64 = 0x4;
 #[derive(Debug, Clone, Serialize)]
 pub struct SelectedGraphics {
     pub object_index: usize,
@@ -174,6 +176,11 @@ impl<'a> Walker<'a, '_> {
             }
         }
         match obj.class_name.as_str() {
+            // A solid without this flag is kept but not drawn: the slab behind the letters of a model text (Snowdon
+            // Architectural, all seven of them), and 19 solids of Snowdon Site that Revit does not show.
+            "Geometry" | "GPolyMesh" if obj.fields["m_GInfo"]["m_flags"].as_u64().is_some_and(|f| f & DRAWN == 0) => {
+                self.result.excluded_visibility_branches += 1
+            }
             "Geometry" | "GPolyMesh" => self.result.selected.push(SelectedGraphics {
                 object_index: index,
                 source_owner_id: self.source_owner_id,
@@ -617,5 +624,16 @@ mod tests {
             assert_eq!(result.selected.len(), 0);
             assert_eq!((result.excluded_visibility_branches, result.diagnostics.len()), (hidden, problems), "{:?}", result.diagnostics);
         }
+    }
+
+    #[test]
+    fn the_slab_behind_a_model_text_is_not_drawn() {
+        let text = |flags: u64| graph(vec![
+            ("GElement", json!({ "m_GInfo": { "m_flags": SHOWN }, "m_subNodes": [{ "offset": 0, "pointer_token": 1, "class_tag": 1 }] })),
+            ("Geometry", json!({ "m_GInfo": { "m_flags": flags }, "m_pFaces": [{}] })),
+        ]);
+        assert_eq!(select_graphics(&text(573444)).selected.len(), 1);
+        let slab = select_graphics(&text(573440));
+        assert!(slab.selected.is_empty() && slab.diagnostics.is_empty() && slab.excluded_visibility_branches == 1);
     }
 }
