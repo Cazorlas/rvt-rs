@@ -1245,10 +1245,16 @@ fn cylinder_face_indexed(
         trim_uv,
     })
 }
+fn no_style() -> i64 {
+    -1
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Primitive {
     pub source_owner_id: Option<u64>,
     pub object_index: usize,
+    /// Graphics style of the solid or mesh itself: the sub-category that shows or hides it (-1 when none is saved).
+    #[serde(default = "no_style")]
+    pub object_style_id: i64,
     pub face_tag: i64,
     pub render_style_id: i64,
     pub material_id: Option<i64>,
@@ -1347,6 +1353,7 @@ pub fn graphics_with_resolver_at_detail<'a>(
                             decoded.push(Primitive {
                                 source_owner_id: selected.source_owner_id,
                                 object_index: oi,
+                    object_style_id: crate::native_metadata::identifier(&obj.fields["m_GInfo"]["m_categoryId"]).unwrap_or(-1),
                                 face_tag: m.face_tag,
                                 render_style_id: m.render_style_id,
                                 material_id: None,
@@ -1380,6 +1387,7 @@ pub fn graphics_with_resolver_at_detail<'a>(
                 decoded.push(Primitive {
                     source_owner_id: selected.source_owner_id,
                     object_index: oi,
+                    object_style_id: crate::native_metadata::identifier(&obj.fields["m_GInfo"]["m_categoryId"]).unwrap_or(-1),
                     face_tag: obj.fields["m_GInfo"]["m_tag"].as_i64().unwrap_or(-1),
                     render_style_id: crate::native_metadata::identifier(
                         &obj.fields["m_interiorGStyleID"],
