@@ -1451,7 +1451,9 @@ fn facets(f: &Value) -> Result<(Vec<[f64; 3]>, Vec<[f64; 3]>, Vec<[u32; 3]>)> {
         ensure!(a.len() == 3, "nontriangle facet");
         let mut t = [0usize; 3];
         for k in 0..3 {
-            t[k] = usize::try_from(a[k].as_u64().context("facet index")?)?;
+            // Saved as unsigned 16-bit, decoded as signed: a mesh of more than 32,767 points has negative numbers here.
+            let index = a[k].as_i64().context("facet index")?;
+            t[k] = usize::try_from(if (-0x8000..0).contains(&index) { index + 0x10000 } else { index })?;
             ensure!(t[k] < points.len(), "facet index bounds")
         }
         let [a, b, c] = t.map(|k| points[k]);
@@ -1584,6 +1586,19 @@ mod tests {
         let a = vec![[0., 0.], [4., 0.], [4., 4.], [0., 4.]];
         let b = vec![[2., 1.], [6., 1.], [6., 3.], [2., 3.]];
         assert!(fill_rings(&[a, b], &[0., 6.], &[0., 4.]).is_err());
+    }
+
+    #[test]
+    fn a_polymesh_of_more_than_32767_points_keeps_every_facet() {
+        let mut points = vec![serde_json::json!([0., 0., 0.]); 40_000];
+        points[39_998] = serde_json::json!([1., 0., 0.]);
+        points[39_999] = serde_json::json!([0., 1., 0.]);
+        let mesh = |last: i64| serde_json::json!({
+            "m_pointsArr": points, "m_facetsArr": [[0, 39_998 - 65_536, last]], "m_normalsArr": [], "m_normalsFlag": 0,
+        });
+        let (corners, _, triangles) = facets(&mesh(39_999 - 65_536)).unwrap();
+        assert_eq!((corners, triangles.len()), (vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]], 1));
+        assert!(facets(&mesh(-1)).is_err(), "65,535 is not a point of this mesh");
     }
 
     #[test]
